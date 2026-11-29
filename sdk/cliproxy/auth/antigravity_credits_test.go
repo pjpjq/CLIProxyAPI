@@ -98,7 +98,7 @@ func (h *captureLogHook) Fire(entry *log.Entry) error {
 	return nil
 }
 
-func TestManagerExecuteStream_AntigravityCreditsFallbackAfterBootstrap429(t *testing.T) {
+func TestManagerExecuteStream_AntigravityCreditsStopsAfterBootstrapQuota429(t *testing.T) {
 	const model = "claude-opus-4-6-thinking"
 	executor := &antigravityCreditsFallbackExecutor{}
 	manager := NewManager(nil, nil, nil)
@@ -113,28 +113,14 @@ func TestManagerExecuteStream_AntigravityCreditsFallbackAfterBootstrap429(t *tes
 	}
 
 	streamResult, errExecute := manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-	if errExecute != nil {
-		t.Fatalf("execute stream: %v", errExecute)
+	if statusCodeFromError(errExecute) != http.StatusTooManyRequests || errExecute.Error() != "quota exhausted" {
+		t.Fatalf("execute stream error = %v, want original quota exhausted 429", errExecute)
 	}
-
-	var payload []byte
-	for chunk := range streamResult.Chunks {
-		if chunk.Err != nil {
-			t.Fatalf("unexpected stream error: %v", chunk.Err)
-		}
-		payload = append(payload, chunk.Payload...)
+	if streamResult != nil {
+		t.Fatalf("stream result = %v, want nil after terminal bootstrap error", streamResult)
 	}
-	if string(payload) != "credits fallback" {
-		t.Fatalf("payload = %q, want %q", string(payload), "credits fallback")
-	}
-	if got := streamResult.Headers.Get("X-Credits"); got != model {
-		t.Fatalf("X-Credits header = %q, want routed model", got)
-	}
-	if len(executor.streamCreditsRequested) != 2 {
-		t.Fatalf("stream calls = %d, want 2", len(executor.streamCreditsRequested))
-	}
-	if executor.streamCreditsRequested[0] || !executor.streamCreditsRequested[1] {
-		t.Fatalf("credits flags = %v, want [false true]", executor.streamCreditsRequested)
+	if len(executor.streamCreditsRequested) != 1 || executor.streamCreditsRequested[0] {
+		t.Fatalf("credits flags = %v, want [false]", executor.streamCreditsRequested)
 	}
 }
 

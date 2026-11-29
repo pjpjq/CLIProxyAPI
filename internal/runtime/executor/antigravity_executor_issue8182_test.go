@@ -356,7 +356,7 @@ func TestAntigravityExecutorDirectModelCredits_Capacity503DoesNotMaskPrior404Coo
 	}
 }
 
-func TestAntigravityManagerCreditsFallback_SwitchedVariantRecoversDespiteSourceModelCooldown_Issue8182(t *testing.T) {
+func TestAntigravityExecutorExplicitCredits_LateVariantAdmissionDespiteSourceModelCooldown_Issue8182(t *testing.T) {
 	const group = "claude-credits-v8182"
 	const high, low = group + "-high", group + "-low"
 	const quotaError = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exhausted","details":[{"reason":"QUOTA_EXHAUSTED"}]}}`
@@ -389,18 +389,6 @@ func TestAntigravityManagerCreditsFallback_SwitchedVariantRecoversDespiteSourceM
 				credit := ojson.GetBytes(body, "enabledCreditTypes.0").Str
 				attempts <- credit
 				if credit == "" {
-					// Simulate a concurrent request placing the source model ("high") into a
-					// non-quota 403 cooldown while this request fails with quota 429 on "low".
-					manager.MarkResult(t.Context(), cliproxyauth.Result{
-						AuthID:            registered.ID,
-						Provider:          "antigravity",
-						Model:             high,
-						RouteModel:        high,
-						Success:           false,
-						Error:             &cliproxyauth.Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
-						CredentialVersion: registered.CredentialVersion,
-						RegistrationEpoch: registered.RegistrationEpoch,
-					})
 					w.WriteHeader(http.StatusTooManyRequests)
 					_, _ = io.WriteString(w, quotaError)
 					return
@@ -432,18 +420,48 @@ func TestAntigravityManagerCreditsFallback_SwitchedVariantRecoversDespiteSourceM
 				Available: true,
 				UpdatedAt: time.Now(),
 			})
+			// Simulate a concurrent request placing the source model ("high") into a
+			// non-quota 403 cooldown after an in-flight request selected this auth, before late binding to "low".
+			manager.MarkResult(t.Context(), cliproxyauth.Result{
+				AuthID:            registered.ID,
+				Provider:          "antigravity",
+				Model:             high,
+				RouteModel:        high,
+				Success:           false,
+				Error:             &cliproxyauth.Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+				CredentialVersion: registered.CredentialVersion,
+				RegistrationEpoch: registered.RegistrationEpoch,
+			})
+			cooled, ok := manager.GetByID(registered.ID)
+			if !ok || cooled == nil || cooled.ModelStates[high] == nil || !cooled.ModelStates[high].Unavailable || !cooled.ModelStates[high].NextRetryAfter.After(time.Now()) {
+				t.Fatalf("source model %s was not placed in cooldown: %+v", high, cooled)
+			}
+			if target := cooled.ModelStates[low]; target != nil && target.Unavailable {
+				t.Fatalf("target model %s is unavailable before explicit credits request: %+v", low, target)
+			}
 
 			req := cliproxyexecutor.Request{
 				Model:   high,
 				Payload: []byte(`{"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}`),
 			}
 			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}
+			paidCtx := cliproxyauth.WithAntigravityCredits(t.Context())
+			var errAdmission error
+			if stream {
+				_, errAdmission = manager.ExecuteStream(paidCtx, []string{"antigravity"}, req, opts)
+			} else {
+				_, errAdmission = manager.Execute(paidCtx, []string{"antigravity"}, req, opts)
+			}
+			var authErr *cliproxyauth.Error
+			if !errors.As(errAdmission, &authErr) || authErr.Code != "auth_unavailable" || len(attempts) != 0 {
+				t.Fatalf("Manager admitted cooled source model: err=%v generation calls=%d, want auth_unavailable without HTTP", errAdmission, len(attempts))
+			}
 
 			var payload []byte
 			var errExec error
 			if stream {
 				var streamRes *cliproxyexecutor.StreamResult
-				streamRes, errExec = manager.ExecuteStream(t.Context(), []string{"antigravity"}, req, opts)
+				streamRes, errExec = e.ExecuteStream(paidCtx, cooled, req, opts)
 				if errExec == nil && streamRes != nil {
 					for chunk := range streamRes.Chunks {
 						if chunk.Err != nil {
@@ -454,7 +472,7 @@ func TestAntigravityManagerCreditsFallback_SwitchedVariantRecoversDespiteSourceM
 				}
 			} else {
 				var resp cliproxyexecutor.Response
-				resp, errExec = manager.Execute(t.Context(), []string{"antigravity"}, req, opts)
+				resp, errExec = e.Execute(paidCtx, cooled, req, opts)
 				payload = resp.Payload
 			}
 
@@ -464,11 +482,11 @@ func TestAntigravityManagerCreditsFallback_SwitchedVariantRecoversDespiteSourceM
 			if !strings.Contains(string(payload), "recovered") {
 				t.Fatalf("%s payload = %q, want recovered", mode, string(payload))
 			}
-			if len(attempts) != 2 {
-				t.Fatalf("attempts = %d, want 2 (initial + credits retry)", len(attempts))
+			if len(attempts) != 1 {
+				t.Fatalf("attempts = %d, want one explicitly paid request", len(attempts))
 			}
-			if first, second := <-attempts, <-attempts; first != "" || second != "GOOGLE_ONE_AI" {
-				t.Fatalf("credits on initial/retry = %q/%q, want empty/GOOGLE_ONE_AI", first, second)
+			if first := <-attempts; first != "GOOGLE_ONE_AI" {
+				t.Fatalf("credits on request = %q, want GOOGLE_ONE_AI", first)
 			}
 		})
 	}

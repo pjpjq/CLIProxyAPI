@@ -1629,7 +1629,7 @@ func TestAntigravityHub2360Round2Findings(t *testing.T) {
 		billingDisabled401 := `{"error":{"code":401,"status":"UNAUTHENTICATED","message":"Billing disabled","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"BILLING_DISABLED"}]}}`
 		tokenExpired401 := `{"error":{"code":401,"status":"UNAUTHENTICATED","message":"Request had invalid authentication credentials.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}]}}`
 
-		t.Run("Manager_Execute_401_BILLING_DISABLED_no_refresh_no_rejected_token_failover_succeeds", func(t *testing.T) {
+		t.Run("Manager_Execute_401_BILLING_DISABLED_no_refresh_no_rejected_token_no_failover", func(t *testing.T) {
 			const model = "gemini-4-argon-round2-401-billing"
 			var callsA, callsB atomic.Int32
 			srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1672,18 +1672,19 @@ func TestAntigravityHub2360Round2Findings(t *testing.T) {
 				}
 			}
 
-			resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
+			_, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
 				Model:   model,
 				Payload: reqPayload,
 			}, cliproxyexecutor.Options{
 				SourceFormat:   sdktranslator.FormatAntigravity,
 				ResponseFormat: sdktranslator.FormatAntigravity,
 			})
-			if errExec != nil || !strings.Contains(string(resp.Payload), "ok-round2") {
-				t.Fatalf("Execute() = (%q, %v), want ok-round2 via authB", string(resp.Payload), errExec)
+			var status interface{ StatusCode() int }
+			if !errors.As(errExec, &status) || status.StatusCode() != http.StatusUnauthorized || !strings.Contains(errExec.Error(), "BILLING_DISABLED") {
+				t.Fatalf("Execute() error = %v, want preserved terminal 401 BILLING_DISABLED", errExec)
 			}
-			if callsA.Load() != 1 || callsB.Load() != 1 {
-				t.Fatalf("callsA=%d callsB=%d, want 1, 1", callsA.Load(), callsB.Load())
+			if callsA.Load() != 1 || callsB.Load() != 0 {
+				t.Fatalf("callsA=%d callsB=%d, want 1, 0 (no retry or sibling fan-out)", callsA.Load(), callsB.Load())
 			}
 			if countedExec.refreshCalls.Load() != 0 {
 				t.Fatalf("refreshCalls = %d, want 0 for 401 BILLING_DISABLED", countedExec.refreshCalls.Load())
@@ -1699,7 +1700,7 @@ func TestAntigravityHub2360Round2Findings(t *testing.T) {
 				t.Fatalf("authA.NextRefreshAfter = %v, want zero (no background refresh scheduled)", gotA.NextRefreshAfter)
 			}
 			if !gotA.Unavailable {
-				t.Fatal("authA.Unavailable = false, want true (cooled for failover)")
+				t.Fatal("authA.Unavailable = false, want true (terminal credential cooldown)")
 			}
 			if gotA.LastError == nil || gotA.LastError.Code != cliproxyauth.ErrorCodeTerminalUnauthorized {
 				t.Fatalf("authA.LastError = %+v, want Code=%q", gotA.LastError, cliproxyauth.ErrorCodeTerminalUnauthorized)

@@ -610,38 +610,28 @@ func TestAntigravityLateVariantSessionAffinityQuotaHandling(t *testing.T) {
 				calls[authA.ID] = 0
 				calls[authB.ID] = 0
 				res2, errStream := manager.ExecuteStream(ctx, []string{provider}, req, opts)
-				if mode == SessionAffinityRebindOnNever {
-					gotErr := errStream
-					if gotErr == nil && res2 != nil && res2.Chunks != nil {
-						for chunk := range res2.Chunks {
-							if chunk.Err != nil {
-								gotErr = chunk.Err
-								break
-							}
+				gotErr := errStream
+				if gotErr == nil && res2 != nil && res2.Chunks != nil {
+					for chunk := range res2.Chunks {
+						if chunk.Err != nil {
+							gotErr = chunk.Err
+							break
 						}
 					}
-					if gotErr == nil || statusCodeFromError(gotErr) != http.StatusTooManyRequests {
-						t.Fatalf("rebind-on=never bootstrap 429 = %v (status=%d), want HTTP 429", gotErr, statusCodeFromError(gotErr))
-					}
-					var authErr *Error
-					if errors.As(gotErr, &authErr) && authErr != nil && authErr.Code == "session_auth_retry" {
-						t.Fatalf("rebind-on=never bootstrap 429 returned session_auth_retry: %v", gotErr)
-					}
-					if calls[authB.ID] != 0 {
-						t.Fatalf("rebind-on=never called authB %d times, want 0", calls[authB.ID])
-					}
-					return
 				}
-
-				if errStream != nil {
-					t.Fatalf("rebind-on=quota bootstrap 429 failover err=%v", errStream)
+				if gotErr == nil || statusCodeFromError(gotErr) != http.StatusTooManyRequests || gotErr.Error() != "QUOTA_EXHAUSTED" {
+					t.Fatalf("rebind-on=%s bootstrap error = %v, want original QUOTA_EXHAUSTED 429", mode, gotErr)
 				}
-				if got := readStream(res2); got != authB.ID {
-					t.Fatalf("rebind-on=quota bootstrap 429 payload = %q, want %q", got, authB.ID)
+				if calls[authA.ID] != 1 || calls[authB.ID] != 0 {
+					t.Fatalf("rebind-on=%s bootstrap calls = (A=%d, B=%d), want (1, 0)", mode, calls[authA.ID], calls[authB.ID])
 				}
 				boundID, okBound := affinity.boundAuthForRequest([]string{provider}, routeModel, opts)
-				if !okBound || boundID != authB.ID {
-					t.Fatalf("rebind-on=quota bootstrap 429 boundAuth = (%q, %v), want (%q, true)", boundID, okBound, authB.ID)
+				if mode == SessionAffinityRebindOnQuota {
+					if okBound {
+						t.Fatalf("rebind-on=quota bootstrap 429 boundAuth = (%q, true), want released binding without sibling dispatch", boundID)
+					}
+				} else if !okBound || boundID != authA.ID {
+					t.Fatalf("rebind-on=never bootstrap 429 boundAuth = (%q, %v), want (%q, true)", boundID, okBound, authA.ID)
 				}
 			})
 		}

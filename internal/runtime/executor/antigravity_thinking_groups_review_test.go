@@ -405,14 +405,15 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallback(t *testing.T) {
 		name, model, failure, retryAfter string
 		failureStatus                    int
 		credits, wantRetry, stream       bool
+		explicitCredits                  bool
 		targetStatus                     cliproxyauth.Status
 	}{
-		{name: "direct-low", model: low, failure: quotaError, failureStatus: http.StatusTooManyRequests, credits: true, wantRetry: true},
-		{name: "switched-low", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests, credits: true, wantRetry: true},
-		{name: "switched-low-stream", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests, credits: true, wantRetry: true, stream: true},
+		{name: "direct-low-explicit-credits", model: low, failure: quotaError, failureStatus: http.StatusTooManyRequests, credits: true, explicitCredits: true},
+		{name: "switched-low-explicit-credits", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests, credits: true, explicitCredits: true},
+		{name: "switched-low-stream-explicit-credits", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests, credits: true, explicitCredits: true, stream: true},
 		{name: "switched-long-rate-limit", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, wantRetry: true},
 		{name: "switched-short-rate-limit", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true},
-		{name: "switched-short-quota-hint", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true, wantRetry: true},
+		{name: "switched-short-quota-hint", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true},
 		{name: "switched-short-generic-resource-exhausted", model: high, failure: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted"}}`, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true},
 		{name: "switched-long-capacity-exhausted", model: high, failure: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true},
 		{name: "credits-disabled", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests},
@@ -486,9 +487,13 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallback(t *testing.T) {
 			}
 			var payload []byte
 			var errExecute error
+			requestCtx := t.Context()
+			if tc.explicitCredits {
+				requestCtx = cliproxyauth.WithAntigravityCredits(requestCtx)
+			}
 			if tc.stream {
 				var result *cliproxyexecutor.StreamResult
-				result, errExecute = manager.ExecuteStream(t.Context(), []string{"antigravity"}, req, opts)
+				result, errExecute = manager.ExecuteStream(requestCtx, []string{"antigravity"}, req, opts)
 				if errExecute == nil {
 					for chunk := range result.Chunks {
 						if chunk.Err != nil {
@@ -499,8 +504,14 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallback(t *testing.T) {
 				}
 			} else {
 				var resp cliproxyexecutor.Response
-				resp, errExecute = manager.Execute(t.Context(), []string{"antigravity"}, req, opts)
+				resp, errExecute = manager.Execute(requestCtx, []string{"antigravity"}, req, opts)
 				payload = resp.Payload
+			}
+			if tc.explicitCredits {
+				if errExecute != nil || !strings.Contains(string(payload), "recovered") || len(attempts) != 1 || <-attempts != "GOOGLE_ONE_AI" {
+					t.Fatalf("explicit credits admission failed: err=%v calls=%d", errExecute, len(attempts))
+				}
+				return
 			}
 			if tc.wantRetry {
 				if errExecute != nil || !strings.Contains(string(payload), "recovered") || len(attempts) != 2 {
@@ -520,7 +531,7 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallback(t *testing.T) {
 			if _, errBlocked := creditsEnabled.Execute(t.Context(), current, req, opts); errBlocked == nil || len(attempts) != 0 {
 				t.Fatalf("ordinary request passed target cooldown: err=%v calls=%d", errBlocked, len(attempts))
 			}
-			if tc.credits {
+			if tc.credits && tc.failure != quotaError {
 				if _, errBlocked := e.Execute(cliproxyauth.WithAntigravityCredits(t.Context()), current, req, opts); errBlocked == nil || len(attempts) != 0 {
 					t.Fatalf("credits passed a non-quota cooldown: err=%v calls=%d", errBlocked, len(attempts))
 				}

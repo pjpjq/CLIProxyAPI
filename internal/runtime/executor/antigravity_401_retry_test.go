@@ -1631,7 +1631,7 @@ func TestAntigravity401ReviewFixes(t *testing.T) {
 		}
 	})
 
-	t.Run("in-band HTTP 200 ACCESS_TOKEN_SCOPE_INSUFFICIENT fallback resets 401 retry budget in Execute and executeClaudeNonStream", func(t *testing.T) {
+	t.Run("in-band HTTP 200 ACCESS_TOKEN_SCOPE_INSUFFICIENT stops after same-auth 401 refresh", func(t *testing.T) {
 		const scopeErrBody = `{"error":{"code":403,"message":"Request had insufficient authentication scopes.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`
 
 		t.Run("Execute", func(t *testing.T) {
@@ -1665,7 +1665,7 @@ func TestAntigravity401ReviewFixes(t *testing.T) {
 							Body:       io.NopCloser(strings.NewReader(`{"error":{"code":401,"message":"expired aicode","status":"UNAUTHENTICATED"}}`)),
 						}, nil
 					}
-					// HTTP 200 carrying in-band ACCESS_TOKEN_SCOPE_INSUFFICIENT triggers v1internal fallback.
+					// HTTP 200 carrying in-band ACCESS_TOKEN_SCOPE_INSUFFICIENT terminates without v1internal replay.
 					return &http.Response{
 						StatusCode: http.StatusOK,
 						Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -1693,18 +1693,15 @@ func TestAntigravity401ReviewFixes(t *testing.T) {
 			exec := NewAntigravityExecutor(cfg)
 			auth := newAntigravity401TestAuth("auth-inband-fb-exec", "", "stale-std-tok", "rt-inband-fb-exec")
 			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
-			resp, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
+			_, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
 				Model:   "gemini-2.5-flash",
 				Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
 			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity})
-			if errExec != nil {
-				t.Fatalf("Execute() error = %v, want recovery after v1internal 401 refresh", errExec)
+			if antigravityStatusCodeFromError(errExec) != http.StatusForbidden || !strings.Contains(errExec.Error(), "ACCESS_TOKEN_SCOPE_INSUFFICIENT") {
+				t.Fatalf("Execute() error = %v, want original scope 403", errExec)
 			}
-			if got := ojson.GetBytes(resp.Payload, "response.candidates.0.content.parts.0.text").String(); got != "recovered on v1internal" {
-				t.Fatalf("response text = %q, want recovered on v1internal", got)
-			}
-			if aicodeMints.Load() != 2 || stdMints.Load() != 1 || v1alphaCalls.Load() != 2 || v1internalCalls.Load() != 2 {
-				t.Fatalf("counts: aicodeMints=%d stdMints=%d v1alpha=%d v1internal=%d, want 2/1/2/2",
+			if aicodeMints.Load() != 2 || stdMints.Load() != 0 || v1alphaCalls.Load() != 2 || v1internalCalls.Load() != 0 {
+				t.Fatalf("counts: aicodeMints=%d stdMints=%d v1alpha=%d v1internal=%d, want 2/0/2/0",
 					aicodeMints.Load(), stdMints.Load(), v1alphaCalls.Load(), v1internalCalls.Load())
 			}
 		})
@@ -1740,7 +1737,7 @@ func TestAntigravity401ReviewFixes(t *testing.T) {
 							Body:       io.NopCloser(strings.NewReader(`{"error":{"code":401,"message":"expired aicode","status":"UNAUTHENTICATED"}}`)),
 						}, nil
 					}
-					// HTTP 200 SSE frame carrying in-band ACCESS_TOKEN_SCOPE_INSUFFICIENT triggers v1internal fallback.
+					// HTTP 200 SSE frame carrying in-band ACCESS_TOKEN_SCOPE_INSUFFICIENT terminates without v1internal replay.
 					return &http.Response{
 						StatusCode: http.StatusOK,
 						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -1768,18 +1765,15 @@ func TestAntigravity401ReviewFixes(t *testing.T) {
 			exec := NewAntigravityExecutor(cfg)
 			auth := newAntigravity401TestAuth("auth-inband-fb-claude", "", "stale-std-tok", "rt-inband-fb-claude")
 			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
-			resp, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
+			_, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
 				Model:   "claude-sonnet-4-6",
 				Payload: []byte(`{"model":"claude-sonnet-4-6","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`),
 			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude})
-			if errExec != nil {
-				t.Fatalf("Execute(Claude non-stream) error = %v, want recovery after v1internal 401 refresh", errExec)
+			if antigravityStatusCodeFromError(errExec) != http.StatusForbidden || !strings.Contains(errExec.Error(), "ACCESS_TOKEN_SCOPE_INSUFFICIENT") {
+				t.Fatalf("Execute(Claude non-stream) error = %v, want original scope 403", errExec)
 			}
-			if !strings.Contains(string(resp.Payload), "claude recovered on v1internal") {
-				t.Fatalf("unexpected Claude payload: %s", string(resp.Payload))
-			}
-			if aicodeMints.Load() != 2 || stdMints.Load() != 1 || v1alphaCalls.Load() != 2 || v1internalCalls.Load() != 2 {
-				t.Fatalf("counts: aicodeMints=%d stdMints=%d v1alpha=%d v1internal=%d, want 2/1/2/2",
+			if aicodeMints.Load() != 2 || stdMints.Load() != 0 || v1alphaCalls.Load() != 2 || v1internalCalls.Load() != 0 {
+				t.Fatalf("counts: aicodeMints=%d stdMints=%d v1alpha=%d v1internal=%d, want 2/0/2/0",
 					aicodeMints.Load(), stdMints.Load(), v1alphaCalls.Load(), v1internalCalls.Load())
 			}
 		})

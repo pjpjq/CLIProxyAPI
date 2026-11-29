@@ -191,7 +191,7 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 		}
 	})
 
-	t.Run("Finding4_PostFirstByteSSELocationNotEligibleRecordsBlockWithoutReplayOrCredentialPenalty", func(t *testing.T) {
+	t.Run("Finding4_PostFirstByteSSELocationNotEligibleStopsAndRecordsCooldownWithoutRouteChange", func(t *testing.T) {
 		resetAntigravityAICodeCaches()
 		t.Cleanup(resetAntigravityAICodeCaches)
 		t.Setenv("USE_AICODE", "")
@@ -215,6 +215,9 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 					Body:       io.NopCloser(strings.NewReader(sse)),
 				}, nil
+			case "https://aicode.googleapis.com/v1alpha:generateContent":
+				aicodeCalls.Add(1)
+				return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE"}]}}`))}, nil
 			case "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent":
 				v1internalCalls.Add(1)
 				return &http.Response{
@@ -269,32 +272,29 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 		if aicodeCalls.Load() != 1 || v1internalCalls.Load() != 0 {
 			t.Fatalf("calls during post-first-byte stream: aicode=%d v1internal=%d, want 1/0 (no replay)", aicodeCalls.Load(), v1internalCalls.Load())
 		}
-		if !exec.isAICodeLocationBlocked(auth) {
-			t.Fatal("expected post-first-byte SSE LOCATION_NOT_ELIGIBLE to record aicodeLocationBlockedCache")
+		if exec.isAICodeLocationBlocked(auth) {
+			t.Fatal("inference refusal must not change the route for later requests")
 		}
 
-		// Manager.MarkResult MUST NOT mark the credential unavailable or disabled.
+		// Manager.MarkResult records the refusal cooldown without disabling the credential.
 		stored, ok := mgr.GetByID(auth.ID)
 		if !ok || stored == nil {
 			t.Fatal("missing auth in Manager")
 		}
-		if stored.Unavailable || stored.Disabled {
-			t.Fatalf("Manager penalized credential after post-first-byte LOCATION_NOT_ELIGIBLE: unavailable=%v disabled=%v", stored.Unavailable, stored.Disabled)
+		if !stored.Unavailable || stored.Disabled {
+			t.Fatalf("Manager refusal cooldown: unavailable=%v disabled=%v, want true/false", stored.Unavailable, stored.Disabled)
 		}
 
-		// Next request on the same Manager seamlessly routes to v1internal without hitting aicode.
-		resp2, err2 := mgr.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{
+		// Next request on the same Manager honors cooldown without replay on either endpoint.
+		_, err2 := mgr.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{
 			Model:   "gemini-2.5-flash",
 			Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"next turn"}]}]}`),
 		}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini})
-		if err2 != nil {
-			t.Fatalf("subsequent Execute error = %v", err2)
+		if err2 == nil {
+			t.Fatal("subsequent Execute succeeded during refusal cooldown")
 		}
-		if !strings.Contains(string(resp2.Payload), "subsequent v1internal ok") {
-			t.Fatalf("subsequent Execute payload = %s", string(resp2.Payload))
-		}
-		if aicodeCalls.Load() != 1 || v1internalCalls.Load() != 1 {
-			t.Fatalf("post-block calls: aicode=%d v1internal=%d, want 1/1", aicodeCalls.Load(), v1internalCalls.Load())
+		if aicodeCalls.Load() != 1 || v1internalCalls.Load() != 0 {
+			t.Fatalf("post-refusal calls: aicode=%d v1internal=%d, want 1/0", aicodeCalls.Load(), v1internalCalls.Load())
 		}
 	})
 
@@ -345,24 +345,24 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 				wantFallback: false,
 			},
 			{
-				name:          "http_403_pure_ACCESS_TOKEN_SCOPE_INSUFFICIENT_sets_cooldown_and_falls_back",
+				name:          "http_403_pure_ACCESS_TOKEN_SCOPE_INSUFFICIENT_stops_without_route_change",
 				statusCode:    http.StatusForbidden,
 				body:          `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`,
-				wantFallback:  true,
-				wantScopeCool: true,
+				wantFallback:  false,
+				wantScopeCool: false,
 			},
 			{
-				name:         "http_403_pure_LOCATION_NOT_ELIGIBLE_sets_loc_block_and_falls_back",
+				name:         "http_403_pure_LOCATION_NOT_ELIGIBLE_stops_without_route_change",
 				statusCode:   http.StatusForbidden,
 				body:         `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]}}`,
-				wantFallback: true,
-				wantLocBlock: true,
+				wantFallback: false,
+				wantLocBlock: false,
 			},
 			{
-				name:         "http_403_zero_ErrorInfo_PERMISSION_DENIED_falls_back",
+				name:         "http_403_zero_ErrorInfo_PERMISSION_DENIED_stops_without_route_change",
 				statusCode:   http.StatusForbidden,
 				body:         `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"backend denied"}}`,
-				wantFallback: true,
+				wantFallback: false,
 			},
 			{
 				name:         "inband_http200_code7_explicit_PERMISSION_DENIED_zero_ErrorInfo_never_falls_back",
@@ -1219,10 +1219,11 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 				wantErrStatus: http.StatusInternalServerError,
 			},
 			{
-				name:          "403_permission_denied_scope_still_falls_back_and_cools_down",
+				name:          "403_permission_denied_scope_stops_without_route_change",
 				inBandJSON:    `{"error":{"code":7,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}`,
-				wantFallback:  true,
-				wantScopeCool: true,
+				wantFallback:  false,
+				wantErrStatus: http.StatusForbidden,
+				wantScopeCool: false,
 			},
 		}
 		for _, mode := range []string{"Execute_Gemini", "Execute_ClaudeNonStream", "ExecuteStream"} {

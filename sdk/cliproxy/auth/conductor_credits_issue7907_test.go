@@ -71,7 +71,7 @@ func TestManagerExecute_AntigravityCreditsRefreshesAndRetriesUnauthorized(t *tes
 		t.Fatalf("register auth: %v", errRegister)
 	}
 
-	resp, errExecute := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	resp, errExecute := manager.Execute(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 	if errExecute != nil {
 		t.Fatalf("Execute error = %v, want success after credits refresh retry", errExecute)
 	}
@@ -131,7 +131,7 @@ func TestManagerExecute_AntigravityCreditsPropagatesCancellationDuringRefresh(t 
 		t.Fatalf("register auth: %v", errRegister)
 	}
 
-	_, errExecute := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	_, errExecute := manager.Execute(WithAntigravityCredits(ctx), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 	if !errors.Is(errExecute, context.Canceled) {
 		t.Fatalf("Execute error = %v, want context canceled", errExecute)
 	}

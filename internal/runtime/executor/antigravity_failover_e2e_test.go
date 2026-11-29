@@ -94,8 +94,8 @@ func TestAntigravityManagerFailoverMultiTurnABBandABA(t *testing.T) {
 			mu.Unlock()
 			if failFlag != nil && failFlag.Load() {
 				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusTooManyRequests)
-				_, _ = w.Write([]byte(`{"error":{"code":429,"message":"quota exhausted","status":"RESOURCE_EXHAUSTED"}}`))
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":503,"message":"backend unavailable","status":"UNAVAILABLE"}}`))
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -153,7 +153,7 @@ func TestAntigravityManagerFailoverMultiTurnABBandABA(t *testing.T) {
 			t.Fatalf("turn 1 Account A calls = %d, want 1", countA1)
 		}
 
-		// Turn 2: force Account A to fail with 429 -> Manager fails over to Account B.
+		// Turn 2: force Account A to fail transiently with 503 -> Manager fails over to Account B.
 		// Account B must NOT see sigA and records sigB from its response.
 		failA.Store(true)
 		turn2 := []byte(`{"request":{"sessionId":"` + sessionID + `","contents":[

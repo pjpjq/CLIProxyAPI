@@ -323,7 +323,7 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 		}
 	})
 
-	t.Run("credential-terminal policy codes fail over from Auth A to healthy sibling Auth B in conductor", func(t *testing.T) {
+	t.Run("credential-terminal policy codes stop after Auth A without trying healthy sibling Auth B", func(t *testing.T) {
 		resetAntigravityCreditsRetryState()
 		t.Cleanup(resetAntigravityCreditsRetryState)
 
@@ -380,22 +380,20 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 					}
 				}
 
-				resp, errRun := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
+				_, errRun := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
 					Model:   model,
 					Payload: reqPayload,
 				}, cliproxyexecutor.Options{
 					SourceFormat:   sdktranslator.FormatAntigravity,
 					ResponseFormat: sdktranslator.FormatAntigravity,
 				})
-				if errRun != nil {
-					t.Fatalf("Execute(%s) error = %v, want failover success on healthy sibling Auth B", reason, errRun)
-				}
-				if !strings.Contains(string(resp.Payload), "ok-from-sibling") {
-					t.Fatalf("Execute(%s) payload = %s, want ok-from-sibling", reason, string(resp.Payload))
+				var status interface{ StatusCode() int }
+				if !errors.As(errRun, &status) || status.StatusCode() != http.StatusForbidden || !strings.Contains(errRun.Error(), reason) {
+					t.Fatalf("Execute(%s) error = %v, want preserved terminal 403 denial", reason, errRun)
 				}
 				calls := exec.recordedCalls()
-				if len(calls) != 2 || calls[0] != authA.ID || calls[1] != authB.ID {
-					t.Fatalf("Execute(%s) calls = %v, want [%s %s]", reason, calls, authA.ID, authB.ID)
+				if len(calls) != 1 || calls[0] != authA.ID {
+					t.Fatalf("Execute(%s) calls = %v, want [%s] without retries or sibling fan-out", reason, calls, authA.ID)
 				}
 			})
 		}
@@ -784,7 +782,7 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 		}
 	})
 
-	t.Run("400 INELIGIBLE_ACCOUNT and MONETIZATION_DENIED fail over cleanly to healthy sibling Auth B", func(t *testing.T) {
+	t.Run("400 INELIGIBLE_ACCOUNT and MONETIZATION_DENIED stop without trying healthy sibling Auth B", func(t *testing.T) {
 		reqPayload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
 		successBody := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok-from-sibling-400"}]}}]}}`
 		successSSE := "data: " + successBody + "\n\n"
@@ -848,31 +846,19 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 						ResponseFormat: sdktranslator.FormatAntigravity,
 						Stream:         stream,
 					}
-					var out string
+					var errRun error
 					if stream {
-						streamRes, errRun := manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model, Payload: reqPayload}, opts)
-						if errRun != nil {
-							t.Fatalf("ExecuteStream(400 %s) error = %v, want failover to Auth B", reason, errRun)
-						}
-						for ch := range streamRes.Chunks {
-							if ch.Err != nil {
-								t.Fatalf("ExecuteStream(400 %s) chunk error = %v", reason, ch.Err)
-							}
-							out += string(ch.Payload)
-						}
+						_, errRun = manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model, Payload: reqPayload}, opts)
 					} else {
-						resp, errRun := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model, Payload: reqPayload}, opts)
-						if errRun != nil {
-							t.Fatalf("Execute(400 %s) error = %v, want failover to Auth B", reason, errRun)
-						}
-						out = string(resp.Payload)
+						_, errRun = manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model, Payload: reqPayload}, opts)
 					}
-					if !strings.Contains(out, "ok-from-sibling-400") {
-						t.Fatalf("%s/%s payload = %q, want ok-from-sibling-400", reason, mode, out)
+					var status interface{ StatusCode() int }
+					if !errors.As(errRun, &status) || status.StatusCode() != http.StatusBadRequest || !strings.Contains(errRun.Error(), reason) {
+						t.Fatalf("%s/%s error = %v, want preserved terminal 400 denial", reason, mode, errRun)
 					}
 					calls := exec.recordedCalls()
-					if len(calls) != 2 || calls[0] != authA.ID || calls[1] != authB.ID {
-						t.Fatalf("%s/%s calls = %v, want [%s %s]", reason, mode, calls, authA.ID, authB.ID)
+					if len(calls) != 1 || calls[0] != authA.ID {
+						t.Fatalf("%s/%s calls = %v, want [%s] without retries or sibling fan-out", reason, mode, calls, authA.ID)
 					}
 				})
 			}
@@ -1410,7 +1396,7 @@ func TestAntigravityHub2360HardBilling402AndDiagnostics(t *testing.T) {
 		}
 	})
 
-	t.Run("HTTP 402 Payment Required is non-retryable, credentialScoped, disables credits, and fails over to Auth B", func(t *testing.T) {
+	t.Run("HTTP 402 Payment Required is non-retryable, credentialScoped, disables credits, and stops before Auth B", func(t *testing.T) {
 		resetAntigravityCreditsRetryState()
 		t.Cleanup(resetAntigravityCreditsRetryState)
 
@@ -1462,7 +1448,7 @@ func TestAntigravityHub2360HardBilling402AndDiagnostics(t *testing.T) {
 			t.Fatal("expected HTTP 402 under credits mode to permanently disable credits")
 		}
 
-		// Conductor check: Auth A 402 fails over to healthy sibling Auth B.
+		// Conductor check: Auth A 402 stops without trying healthy sibling Auth B.
 		model := "gemini-4-argon-402-failover"
 		countingExec := &countingAntigravityExecutor{AntigravityExecutor: NewAntigravityExecutor(&config.Config{})}
 		manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
@@ -1485,19 +1471,20 @@ func TestAntigravityHub2360HardBilling402AndDiagnostics(t *testing.T) {
 				t.Fatalf("Register(%s) error = %v", a.ID, errReg)
 			}
 		}
-		resp, errMgr := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
+		_, errMgr := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{
 			Model:   model,
 			Payload: reqPayload,
 		}, cliproxyexecutor.Options{
 			SourceFormat:   sdktranslator.FormatAntigravity,
 			ResponseFormat: sdktranslator.FormatAntigravity,
 		})
-		if errMgr != nil || !strings.Contains(string(resp.Payload), "ok-after-402") {
-			t.Fatalf("Manager.Execute(402 failover) = (%q, %v), want ok-after-402", string(resp.Payload), errMgr)
+		var status interface{ StatusCode() int }
+		if !errors.As(errMgr, &status) || status.StatusCode() != http.StatusPaymentRequired || !strings.Contains(errMgr.Error(), "payment required") {
+			t.Fatalf("Manager.Execute(402) error = %v, want preserved terminal 402 denial", errMgr)
 		}
 		calls := countingExec.recordedCalls()
-		if len(calls) != 2 || calls[0] != authA.ID || calls[1] != authB.ID {
-			t.Fatalf("Manager.Execute(402 failover) calls = %v, want [%s %s]", calls, authA.ID, authB.ID)
+		if len(calls) != 1 || calls[0] != authA.ID || attemptsA.Load() != 2 || len(*sleeps) != 0 {
+			t.Fatalf("Manager.Execute(402) calls = %v attemptsA=%d sleeps=%v, want [%s], 2 total A attempts, and 0 sleeps", calls, attemptsA.Load(), *sleeps, authA.ID)
 		}
 	})
 
@@ -1595,7 +1582,7 @@ func TestAntigravityHub2360ReviewRemediationPolicy401AndParity(t *testing.T) {
 		}
 	})
 
-	t.Run("Finding 4: real Manager.Execute skips OAuth refresh on 401 API_KEY_INVALID and BILLING_DISABLED and immediately fails over to Auth B", func(t *testing.T) {
+	t.Run("Finding 4: real Manager.Execute skips OAuth refresh on 401 API_KEY_INVALID and BILLING_DISABLED and stops before Auth B", func(t *testing.T) {
 		for _, denialReason := range []string{"API_KEY_INVALID", "BILLING_DISABLED"} {
 			t.Run(denialReason, func(t *testing.T) {
 				var oauthCalls atomic.Int32
@@ -1653,15 +1640,16 @@ func TestAntigravityHub2360ReviewRemediationPolicy401AndParity(t *testing.T) {
 				}
 
 				ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
-				resp, errMgr := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{
+				_, errMgr := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{
 					Model:   model,
 					Payload: reqPayload,
 				}, cliproxyexecutor.Options{
 					SourceFormat:   sdktranslator.FormatAntigravity,
 					ResponseFormat: sdktranslator.FormatAntigravity,
 				})
-				if errMgr != nil || !strings.Contains(string(resp.Payload), "ok-from-b") {
-					t.Fatalf("Manager.Execute(%s) = (%q, %v), want failover success on Auth B", denialReason, string(resp.Payload), errMgr)
+				var status interface{ StatusCode() int }
+				if !errors.As(errMgr, &status) || status.StatusCode() != http.StatusUnauthorized || !strings.Contains(errMgr.Error(), denialReason) {
+					t.Fatalf("Manager.Execute(%s) error = %v, want preserved terminal 401 denial", denialReason, errMgr)
 				}
 				if oauthCalls.Load() != 0 {
 					t.Fatalf("%s oauthCalls = %d, want 0 (non-refreshable 401 must not trigger Manager OAuth refresh)", denialReason, oauthCalls.Load())
@@ -1669,8 +1657,8 @@ func TestAntigravityHub2360ReviewRemediationPolicy401AndParity(t *testing.T) {
 				if attemptsA.Load() != 1 {
 					t.Fatalf("%s attemptsA = %d, want 1 (must not retry rejected Auth A)", denialReason, attemptsA.Load())
 				}
-				if attemptsB.Load() != 1 {
-					t.Fatalf("%s attemptsB = %d, want 1", denialReason, attemptsB.Load())
+				if attemptsB.Load() != 0 {
+					t.Fatalf("%s attemptsB = %d, want 0 (terminal denial must not fan out)", denialReason, attemptsB.Load())
 				}
 			})
 		}

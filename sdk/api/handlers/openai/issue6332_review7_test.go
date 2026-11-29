@@ -274,9 +274,12 @@ func TestIssue6332Review7PartialEOFDoesNotCommitReplay(t *testing.T) {
 	if strings.Contains(writer.Body.String(), "response.completed") {
 		t.Fatalf("truncated upstream stream must not emit synthetic completion: %s", writer.Body.String())
 	}
-	items, ok := cache.GetAntigravityReasoningReplayItems(issue6332ReviewModel, "responses:"+t.Name())
+	items, ok := cache.GetAntigravityReasoningReplayItems(issue6332ReviewModel, issue6332ReplayKey(t.Name()))
 	if ok || len(items) != 0 {
 		t.Fatal("truncated upstream stream without finishReason committed replay items")
+	}
+	if items, ok := cache.GetAntigravityReasoningReplayItems(issue6332ReviewModel, "responses:"+t.Name()); ok || len(items) > 0 {
+		t.Fatal("credential replay leaked into the unscoped session key")
 	}
 }
 
@@ -297,8 +300,11 @@ func TestIssue6332Review7CleanEOFNoFinishReasonCommitsReplay(t *testing.T) {
 	if !strings.Contains(writer.Body.String(), "response.completed") {
 		t.Fatalf("expected synthetic EOF completion: %s", writer.Body.String())
 	}
-	items, ok := cache.GetAntigravityReasoningReplayItems(issue6332ReviewModel, "responses:"+t.Name())
+	items, ok := cache.GetAntigravityReasoningReplayItems(issue6332ReviewModel, issue6332ReplayKey(t.Name()))
 	if !ok || len(items) == 0 {
 		t.Fatalf("clean-EOF tool stream without finishReason did not commit replay items (ok=%v)", ok)
+	}
+	if items, ok := cache.GetAntigravityReasoningReplayItems(issue6332ReviewModel, "responses:"+t.Name()); ok || len(items) > 0 {
+		t.Fatal("credential replay leaked into the unscoped session key")
 	}
 }

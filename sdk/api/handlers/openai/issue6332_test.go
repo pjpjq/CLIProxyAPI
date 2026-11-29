@@ -2,7 +2,9 @@ package openai
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +33,13 @@ import (
 type issue6332Capture struct {
 	records chan usage.Record
 	authID  string
+}
+
+// The fixture uses token/project; replay is isolated by credential as well as session.
+func issue6332ReplayKey(session string) string {
+	grant := sha256.Sum256([]byte("\x00token"))
+	scope := fmt.Sprintf("id:%s\x00grant:%x\x00project", session, grant[:8])
+	return fmt.Sprintf("auth:%x:responses:%s", sha256.Sum256([]byte(scope)), session)
 }
 
 func (p *issue6332Capture) HandleUsage(_ context.Context, r usage.Record) {
@@ -346,10 +355,13 @@ func TestIssue6332ReasoningReplayTwoTurns(t *testing.T) {
 			first := `{"model":"gemini-3.7-flash","input":[{"role":"user","content":"hello"}],"stream":true,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}}}}]}`
 			downstream := call(first)
 			<-requests
-			items, ok := cache.GetAntigravityReasoningReplayItems(model, "responses:"+session)
+			items, ok := cache.GetAntigravityReasoningReplayItems(model, issue6332ReplayKey(session))
 
 			if !ok || len(items) == 0 {
 				t.Error("complete upstream output did not commit reasoning replay")
+			}
+			if items, ok := cache.GetAntigravityReasoningReplayItems(model, "responses:"+session); ok || len(items) > 0 {
+				t.Error("credential replay leaked into the unscoped session key")
 			}
 			var functionCall ojson.Result
 			for _, line := range strings.Split(downstream, "\n") {

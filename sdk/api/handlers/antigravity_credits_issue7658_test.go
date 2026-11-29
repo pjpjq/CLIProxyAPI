@@ -110,7 +110,7 @@ func TestExecuteStreamWithAuthManager_FirstChunkTOSInCreditsDoesNotReplaySecondA
 		},
 	}, manager)
 
-	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(context.Background(), "claude", model, []byte(`{"model":"`+model+`"}`), "")
+	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(coreauth.WithAntigravityCredits(context.Background()), "claude", model, []byte(`{"model":"`+model+`"}`), "")
 	if dataChan != nil {
 		for range dataChan {
 		}
@@ -125,8 +125,8 @@ func TestExecuteStreamWithAuthManager_FirstChunkTOSInCreditsDoesNotReplaySecondA
 		t.Fatalf("err = %+v, want TOS_VIOLATION", gotErr)
 	}
 	normalCalls, creditsCalls := executor.snapshot()
-	if len(normalCalls) != 1 || normalCalls[0] != "ag-7658-bs-1" {
-		t.Fatalf("normalCalls = %v, want [ag-7658-bs-1] (bootstrap retry must not replay)", normalCalls)
+	if len(normalCalls) != 0 {
+		t.Fatalf("normalCalls = %v, want none with explicit credits", normalCalls)
 	}
 	if len(creditsCalls) != 1 || creditsCalls[0] != "ag-7658-bs-1" {
 		t.Fatalf("creditsCalls = %v, want [ag-7658-bs-1] (second auth must never be called)", creditsCalls)
@@ -239,7 +239,7 @@ func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeValidationRequiredDoesN
 		},
 	}, manager)
 
-	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(context.Background(), "openai-response", model, []byte(`{"model":"`+model+`"}`), "")
+	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(coreauth.WithAntigravityCredits(context.Background()), "openai-response", model, []byte(`{"model":"`+model+`"}`), "")
 	var gotData []byte
 	if dataChan != nil {
 		for chunk := range dataChan {
@@ -259,15 +259,15 @@ func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeValidationRequiredDoesN
 		t.Fatalf("err = %+v, want VALIDATION_REQUIRED", gotErr)
 	}
 	normalCalls, creditsCalls := executor.snapshot()
-	if len(normalCalls) != 1 || normalCalls[0] != "ag-7658-sse-1" {
-		t.Fatalf("normalCalls = %v, want [ag-7658-sse-1] (bootstrap retry must not replay)", normalCalls)
+	if len(normalCalls) != 0 {
+		t.Fatalf("normalCalls = %v, want none with explicit credits", normalCalls)
 	}
 	if len(creditsCalls) != 1 || creditsCalls[0] != "ag-7658-sse-1" {
 		t.Fatalf("creditsCalls = %v, want [ag-7658-sse-1] (second auth must never be called)", creditsCalls)
 	}
 }
 
-func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeValidationRequiredContinueRuleRotates(t *testing.T) {
+func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeValidationRequiredOverridesContinueRule(t *testing.T) {
 	const model = "claude-sonnet-4-6-issue7658-handler-ssecont"
 	wantPayload := "data: {\"type\":\"response.completed\"}\n\n"
 	executor := &issue7658IncompleteSSEValidationExecutor{
@@ -312,7 +312,7 @@ func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeValidationRequiredConti
 		},
 	}, manager)
 
-	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(context.Background(), "openai-response", model, []byte(`{"model":"`+model+`"}`), "")
+	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(coreauth.WithAntigravityCredits(context.Background()), "openai-response", model, []byte(`{"model":"`+model+`"}`), "")
 	var gotData []byte
 	if dataChan != nil {
 		for chunk := range dataChan {
@@ -325,83 +325,94 @@ func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeValidationRequiredConti
 			gotErr = msg
 		}
 	}
-	if gotErr != nil {
-		t.Fatalf("unexpected err = %+v, want rotation to second auth on continue rule", gotErr)
+	if gotErr == nil || gotErr.Error == nil || !strings.Contains(gotErr.Error.Error(), "VALIDATION_REQUIRED") {
+		t.Fatalf("err = %+v, want VALIDATION_REQUIRED despite continue rule", gotErr)
 	}
-	if string(gotData) != wantPayload {
-		t.Fatalf("data = %q, want %q", string(gotData), wantPayload)
+	if len(gotData) != 0 {
+		t.Fatalf("data = %q, want empty before terminal validation error", string(gotData))
+	}
+	normalCalls, creditsCalls := executor.snapshot()
+	if len(normalCalls) != 0 || len(creditsCalls) != 1 || creditsCalls[0] != "ag-7658-ssec-1" {
+		t.Fatalf("normalCalls = %v, creditsCalls = %v, want only first auth with explicit credits", normalCalls, creditsCalls)
 	}
 }
 
 func TestExecuteStreamWithAuthManager_IncompleteSSEBeforeRequestScopedStopDoesNotReplay(t *testing.T) {
-	const model = "claude-sonnet-4-6-issue7658-handler-ssestop"
-	executor := &issue7658IncompleteSSEValidationExecutor{
-		secondAuthID: "ag-7658-ssestop-2",
-		secondData:   []byte("data: {\"type\":\"response.completed\"}\n\n"),
-		errBody:      `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"permission denied"}}`,
-	}
-	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
-	manager.SetConfig(&internalconfig.Config{
-		QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true},
-		OAuthRequestScopedErrors: map[string][]internalconfig.RequestScopedErrorRule{
-			"antigravity": {
-				{
-					Status: http.StatusForbidden,
-					Match:  []string{"permission denied"},
-					Action: "stop",
+	for _, action := range []string{"default", "stop", "continue"} {
+		t.Run(action, func(t *testing.T) {
+			const model = "claude-sonnet-4-6-issue7658-handler-ssestop"
+			executor := &issue7658IncompleteSSEValidationExecutor{
+				secondAuthID: "ag-7658-ssestop-2",
+				secondData:   []byte("data: {\"type\":\"response.completed\"}\n\n"),
+				errBody:      `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"permission denied"}}`,
+			}
+			manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+			cfg := &internalconfig.Config{
+				QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true},
+			}
+			if action != "default" {
+				cfg.OAuthRequestScopedErrors = map[string][]internalconfig.RequestScopedErrorRule{
+					"antigravity": {
+						{
+							Status: http.StatusForbidden,
+							Match:  []string{"permission denied"},
+							Action: action,
+						},
+					},
+				}
+			}
+			manager.SetConfig(cfg)
+			manager.SetRetryConfig(0, 0, 1)
+			manager.RegisterExecutor(executor)
+
+			for _, id := range []string{"ag-7658-ssestop-1", "ag-7658-ssestop-2"} {
+				if _, errReg := manager.Register(context.Background(), &coreauth.Auth{
+					ID:         id,
+					Provider:   "antigravity",
+					Status:     coreauth.StatusActive,
+					Attributes: map[string]string{coreauth.AttributeAuthKind: coreauth.AuthKindOAuth},
+				}); errReg != nil {
+					t.Fatalf("Register(%s): %v", id, errReg)
+				}
+				registry.GetGlobalRegistry().RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
+			}
+			t.Cleanup(func() {
+				registry.GetGlobalRegistry().UnregisterClient("ag-7658-ssestop-1")
+				registry.GetGlobalRegistry().UnregisterClient("ag-7658-ssestop-2")
+			})
+
+			handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{
+				Streaming: sdkconfig.StreamingConfig{
+					BootstrapRetries: 1,
 				},
-			},
-		},
-	})
-	manager.SetRetryConfig(0, 0, 1)
-	manager.RegisterExecutor(executor)
+			}, manager)
 
-	for _, id := range []string{"ag-7658-ssestop-1", "ag-7658-ssestop-2"} {
-		if _, errReg := manager.Register(context.Background(), &coreauth.Auth{
-			ID:         id,
-			Provider:   "antigravity",
-			Status:     coreauth.StatusActive,
-			Attributes: map[string]string{coreauth.AttributeAuthKind: coreauth.AuthKindOAuth},
-		}); errReg != nil {
-			t.Fatalf("Register(%s): %v", id, errReg)
-		}
-		registry.GetGlobalRegistry().RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
-	}
-	t.Cleanup(func() {
-		registry.GetGlobalRegistry().UnregisterClient("ag-7658-ssestop-1")
-		registry.GetGlobalRegistry().UnregisterClient("ag-7658-ssestop-2")
-	})
-
-	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{
-		Streaming: sdkconfig.StreamingConfig{
-			BootstrapRetries: 1,
-		},
-	}, manager)
-
-	dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(context.Background(), "openai-response", model, []byte(`{"model":"`+model+`"}`), "")
-	var gotData []byte
-	if dataChan != nil {
-		for chunk := range dataChan {
-			gotData = append(gotData, chunk...)
-		}
-	}
-	var gotErr *interfaces.ErrorMessage
-	for msg := range errChan {
-		if msg != nil {
-			gotErr = msg
-		}
-	}
-	if len(gotData) != 0 {
-		t.Fatalf("data = %q, want empty", string(gotData))
-	}
-	if gotErr == nil || gotErr.Error == nil || !strings.Contains(gotErr.Error.Error(), "permission denied") {
-		t.Fatalf("err = %+v, want permission denied", gotErr)
-	}
-	normalCalls, creditsCalls := executor.snapshot()
-	if len(normalCalls) != 1 || normalCalls[0] != "ag-7658-ssestop-1" {
-		t.Fatalf("normalCalls = %v, want [ag-7658-ssestop-1] (stop rule must block bootstrap replay)", normalCalls)
-	}
-	if len(creditsCalls) != 1 || creditsCalls[0] != "ag-7658-ssestop-1" {
-		t.Fatalf("creditsCalls = %v, want [ag-7658-ssestop-1]", creditsCalls)
+			dataChan, _, errChan := handler.ExecuteStreamWithAuthManager(coreauth.WithAntigravityCredits(context.Background()), "openai-response", model, []byte(`{"model":"`+model+`"}`), "")
+			var gotData []byte
+			if dataChan != nil {
+				for chunk := range dataChan {
+					gotData = append(gotData, chunk...)
+				}
+			}
+			var gotErr *interfaces.ErrorMessage
+			for msg := range errChan {
+				if msg != nil {
+					gotErr = msg
+				}
+			}
+			if len(gotData) != 0 {
+				t.Fatalf("data = %q, want empty", string(gotData))
+			}
+			if gotErr == nil || gotErr.StatusCode != http.StatusForbidden || gotErr.Error == nil || gotErr.Error.Error() != executor.errBody {
+				t.Fatalf("err = %+v, want original permission denied 403", gotErr)
+			}
+			normalCalls, creditsCalls := executor.snapshot()
+			if len(normalCalls) != 0 {
+				t.Fatalf("normalCalls = %v, want none with explicit credits", normalCalls)
+			}
+			if len(creditsCalls) != 1 || creditsCalls[0] != "ag-7658-ssestop-1" {
+				t.Fatalf("creditsCalls = %v, want [ag-7658-ssestop-1]", creditsCalls)
+			}
+		})
 	}
 }

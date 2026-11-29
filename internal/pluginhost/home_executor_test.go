@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -49,9 +50,11 @@ func homeExecutorRecord(executor pluginapi.ProviderExecutor, providers ...string
 }
 
 func homeExecutorTestAuth(token, project string, expiry time.Time) coreauth.Auth {
+	binding := sha256.Sum256([]byte("\x00" + token))
 	return coreauth.Auth{ID: homePluginAuth, Provider: "antigravity", Status: coreauth.StatusActive,
 		Attributes: map[string]string{"source": "home"},
-		Metadata:   map[string]any{"type": "antigravity", "access_token": token, "project_id": project, "expired": expiry.UTC().Format(time.RFC3339)}}
+		Metadata: map[string]any{"type": "antigravity", "access_token": token, "project_id": project, "expired": expiry.UTC().Format(time.RFC3339),
+			"cpa_signature_cache_grant": "grant:home-test", "cpa_signature_cache_grant_binding": fmt.Sprintf("grant:%x", binding[:8])}}
 }
 
 func homeExecutorDispatchJSON(t *testing.T, auth coreauth.Auth, pluginID string) []byte {

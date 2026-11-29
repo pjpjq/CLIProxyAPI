@@ -1433,7 +1433,7 @@ func TestAntigravityHub2360Round2ManagerFindings(t *testing.T) {
 			}
 		})
 
-		t.Run("429_QUOTA_EXHAUSTED_3600s_refuses_normal_retry_but_still_allows_credits_lane", func(t *testing.T) {
+		t.Run("429_QUOTA_EXHAUSTED_3600s_stops_request_without_credits_fallback", func(t *testing.T) {
 			const model = "claude-sonnet-4-6-r2-credits-3600"
 			var mu sync.Mutex
 			var calls []string
@@ -1466,14 +1466,14 @@ func TestAntigravityHub2360Round2ManagerFindings(t *testing.T) {
 				t.Fatalf("Register error = %v", errReg)
 			}
 			resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-			if errExec != nil || string(resp.Payload) != "ok-via-credits" {
-				t.Fatalf("Execute() = (%q, %v), want ok-via-credits", string(resp.Payload), errExec)
+			if statusCodeFromError(errExec) != http.StatusTooManyRequests || !strings.Contains(errExec.Error(), `"reason":"QUOTA_EXHAUSTED"`) {
+				t.Fatalf("Execute() = (%q, %v), want original quota exhausted 429", string(resp.Payload), errExec)
 			}
 			mu.Lock()
 			gotCalls := append([]string(nil), calls...)
 			mu.Unlock()
-			if len(gotCalls) != 2 || gotCalls[0] != "ag-r2-cred-only:credits=false" || gotCalls[1] != "ag-r2-cred-only:credits=true" {
-				t.Fatalf("calls = %v, want [ag-r2-cred-only:credits=false ag-r2-cred-only:credits=true]", gotCalls)
+			if len(gotCalls) != 1 || gotCalls[0] != "ag-r2-cred-only:credits=false" {
+				t.Fatalf("calls = %v, want [ag-r2-cred-only:credits=false] without credits fallback", gotCalls)
 			}
 		})
 
@@ -1517,9 +1517,11 @@ func TestAntigravityHub2360Round2ManagerFindings(t *testing.T) {
 		}
 		const model = "ag-r2-mgr-terminal-401"
 		var refreshCount atomic.Int32
+		var executeCount atomic.Int32
 		exec := &antigravityPolicyStopTestExecutor{
 			id: "antigravity",
 			execFn: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				executeCount.Add(1)
 				if auth.ID == "ag-r2-term-401" {
 					return cliproxyexecutor.Response{}, antigravityPolicyStopStatusErr{
 						code:                 http.StatusUnauthorized,
@@ -1553,8 +1555,11 @@ func TestAntigravityHub2360Round2ManagerFindings(t *testing.T) {
 			}
 		}
 		resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-		if errExec != nil || string(resp.Payload) != "ok-sibling" {
-			t.Fatalf("Execute() = (%q, %v), want ok-sibling", string(resp.Payload), errExec)
+		if statusCodeFromError(errExec) != http.StatusUnauthorized || !strings.Contains(errExec.Error(), `"reason":"BILLING_DISABLED"`) {
+			t.Fatalf("Execute() = (%q, %v), want original terminal unauthorized error", string(resp.Payload), errExec)
+		}
+		if executeCount.Load() != 1 {
+			t.Fatalf("executeCount = %d, want 1 without sibling failover", executeCount.Load())
 		}
 		if refreshCount.Load() != 0 {
 			t.Fatalf("refreshCount = %d, want 0", refreshCount.Load())

@@ -126,8 +126,8 @@ func TestCrossRepoAlignmentExecutorContracts(t *testing.T) {
 		body := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"denied","details":[{"@type":"type.googleapis.com/google.rpc.DebugInfo","reason":"INVALID_SCOPE"}]}}`)
 
 		reason, okFB := exec.shouldFallbackAICodeToV1Internal(auth, http.StatusForbidden, http.StatusForbidden, body)
-		if !okFB || reason != "PERMISSION_DENIED(no_error_info)" {
-			t.Fatalf("shouldFallbackAICodeToV1Internal() = (%q, %v), want (PERMISSION_DENIED(no_error_info), true)", reason, okFB)
+		if okFB || reason != "" {
+			t.Fatalf("shouldFallbackAICodeToV1Internal() = (%q, %v), want no replay after upstream refusal", reason, okFB)
 		}
 		if exec.isInAICodeScopeCooldown(auth, antigravityNow()) {
 			t.Fatal("non-ErrorInfo DebugInfo INVALID_SCOPE must NOT trigger 1h scope cooldown")
@@ -136,8 +136,8 @@ func TestCrossRepoAlignmentExecutorContracts(t *testing.T) {
 		authDebug := makePaidAuth("non-errorinfo-debuginfo-scope-detail")
 		debugDetailBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"caller lacks permission","details":[{"@type":"type.googleapis.com/google.rpc.DebugInfo","detail":"backend trace: ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`)
 		reasonDebug, okDebugFB := exec.shouldFallbackAICodeToV1Internal(authDebug, http.StatusForbidden, http.StatusForbidden, debugDetailBody)
-		if !okDebugFB || reasonDebug != "PERMISSION_DENIED(no_error_info)" {
-			t.Fatalf("shouldFallbackAICodeToV1Internal(DebugInfo.detail) = (%q, %v), want (PERMISSION_DENIED(no_error_info), true)", reasonDebug, okDebugFB)
+		if okDebugFB || reasonDebug != "" {
+			t.Fatalf("shouldFallbackAICodeToV1Internal(DebugInfo.detail) = (%q, %v), want no replay after upstream refusal", reasonDebug, okDebugFB)
 		}
 		if exec.isInAICodeScopeCooldown(authDebug, antigravityNow()) {
 			t.Fatal("DebugInfo.detail containing ACCESS_TOKEN_SCOPE_INSUFFICIENT must NOT trigger 1h scope cooldown")
@@ -146,8 +146,8 @@ func TestCrossRepoAlignmentExecutorContracts(t *testing.T) {
 		authTypeless := makePaidAuth("typeless-detail-scope-reason")
 		typelessDetailBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"caller lacks permission","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`)
 		reasonTypeless, okTypelessFB := exec.shouldFallbackAICodeToV1Internal(authTypeless, http.StatusForbidden, http.StatusForbidden, typelessDetailBody)
-		if !okTypelessFB || reasonTypeless != "PERMISSION_DENIED(no_error_info)" {
-			t.Fatalf("shouldFallbackAICodeToV1Internal(typeless detail) = (%q, %v), want (PERMISSION_DENIED(no_error_info), true)", reasonTypeless, okTypelessFB)
+		if okTypelessFB || reasonTypeless != "" {
+			t.Fatalf("shouldFallbackAICodeToV1Internal(typeless detail) = (%q, %v), want no replay after upstream refusal", reasonTypeless, okTypelessFB)
 		}
 		if exec.isInAICodeScopeCooldown(authTypeless, antigravityNow()) {
 			t.Fatal("typeless detail carrying ACCESS_TOKEN_SCOPE_INSUFFICIENT must NOT trigger 1h scope cooldown")

@@ -2,6 +2,7 @@ package pluginhost
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,6 +35,13 @@ func (*issue6332NestedLifecycle) HasRequestInterceptors() bool { return false }
 func (*issue6332NestedLifecycle) HasStreamInterceptors() bool  { return false }
 func (h *issue6332NestedLifecycle) CompleteRequest(_ context.Context, c pluginapi.RequestCompletion) {
 	h.completed <- c
+}
+
+// The fixture uses token/project; replay is isolated by credential as well as session.
+func issue6332NestedReplayKey(session string) string {
+	grant := sha256.Sum256([]byte("\x00token"))
+	scope := fmt.Sprintf("id:%s\x00grant:%x\x00project", session, grant[:8])
+	return fmt.Sprintf("auth:%x:responses:%s", sha256.Sum256([]byte(scope)), session)
 }
 
 // Exercise the actual plugin RPC callbacks and stream bridge, not a fake model executor.
@@ -185,10 +193,13 @@ func TestIssue6332PluginNestedDelivery(t *testing.T) {
 			} else {
 				readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancelRead()
-				items, _, _, errGet := cache.GetAntigravityReasoningReplayItemsWithSnapshotRequired(readCtx, model, "responses:"+t.Name())
+				items, _, _, errGet := cache.GetAntigravityReasoningReplayItemsWithSnapshotRequired(readCtx, model, issue6332NestedReplayKey(t.Name()))
 				if errGet != nil || (len(items) > 0) != (mode == "cancel_complete") {
 					t.Errorf("replay must follow upstream completeness, not delivery: %v, %v", items, errGet)
 				}
+			}
+			if items, ok := cache.GetAntigravityReasoningReplayItems(model, "responses:"+t.Name()); ok || len(items) > 0 {
+				t.Error("credential replay leaked into the unscoped session key")
 			}
 		})
 	}

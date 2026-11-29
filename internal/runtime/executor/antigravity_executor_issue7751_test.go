@@ -819,9 +819,10 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 	const model = "gemini-3.1-pro"
 
 	cases := []struct {
-		name            string
-		wantErrSubstr   string
-		firstRoundReply func(req *http.Request) (*http.Response, error)
+		name                 string
+		wantErrSubstr        string
+		wantCredentialScoped bool
+		firstRoundReply      func(req *http.Request) (*http.Response, error)
 	}{
 		{
 			name:          "incomplete onboardUser polling retries in next request-retry round",
@@ -854,8 +855,9 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 			},
 		},
 		{
-			name:          "completed onboardUser LRO error preserves reason and retries in next request-retry round",
-			wantErrSubstr: "UNAVAILABLE",
+			name:                 "completed onboardUser LRO error preserves reason and credential scope",
+			wantErrSubstr:        "UNAVAILABLE",
+			wantCredentialScoped: true,
 			firstRoundReply: func(req *http.Request) (*http.Response, error) {
 				switch {
 				case strings.HasSuffix(req.URL.Path, ":loadCodeAssist"):
@@ -901,11 +903,15 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 				if !errors.As(errDirect, &sErr) {
 					t.Fatalf("expected statusErr, got %T (%v)", errDirect, errDirect)
 				}
-				if sErr.IsCredentialScoped() {
-					t.Fatalf("IsCredentialScoped() = true, want false")
+				if sErr.IsCredentialScoped() != tc.wantCredentialScoped {
+					t.Fatalf("IsCredentialScoped() = %v, want %v", sErr.IsCredentialScoped(), tc.wantCredentialScoped)
 				}
-				if sErr.ErrorCode() != cliproxyauth.ErrorCodeTransientTransport {
-					t.Fatalf("ErrorCode() = %q, want %q", sErr.ErrorCode(), cliproxyauth.ErrorCodeTransientTransport)
+				wantCode := cliproxyauth.ErrorCodeTransientTransport
+				if tc.wantCredentialScoped {
+					wantCode = ""
+				}
+				if sErr.ErrorCode() != wantCode {
+					t.Fatalf("ErrorCode() = %q, want %q", sErr.ErrorCode(), wantCode)
 				}
 
 				// End-to-end Manager test with request-retry = 1 and a single credential:
@@ -972,7 +978,14 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 					Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
 				}
 				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity}
-				if _, errExec := manager.Execute(ctx, []string{"antigravity"}, req, opts); errExec != nil {
+				_, errExec := manager.Execute(ctx, []string{"antigravity"}, req, opts)
+				if tc.wantCredentialScoped {
+					if antigravityStatusCodeFromError(errExec) != http.StatusServiceUnavailable || loadCalls.Load() != 1 || generateCalls.Load() != 0 {
+						t.Fatalf("scoped discovery failure: err=%v load=%d generate=%d, want 503 without immediate retry", errExec, loadCalls.Load(), generateCalls.Load())
+					}
+					return
+				}
+				if errExec != nil {
 					t.Fatalf("Execute() error = %v, want second request-retry round to succeed", errExec)
 				}
 				// Round 1 issues 1 loadCodeAssist (before onboardUser fails); round 2 issues

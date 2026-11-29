@@ -737,30 +737,30 @@ func TestShouldAttemptAntigravityCreditsFallback_GatesNonQuotaErrors(t *testing.
 			want: true,
 		},
 		{
-			name: "allow_plain_quota_exhausted_429",
+			name: "reject_terminal_plain_quota_exhausted_429",
 			err:  &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"},
-			want: true,
+			want: false,
 		},
 		{
-			name: "allow_resource_exhausted_check_quota_429",
+			name: "reject_terminal_resource_exhausted_check_quota_429",
 			err:  issue7658StatusErr{status: http.StatusTooManyRequests, msg: `{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}`},
-			want: true,
+			want: false,
 		},
 		{
-			name: "allow_google_quota_exhausted_429",
+			name: "reject_terminal_google_quota_exhausted_429",
 			err: issue7658StatusErr{
 				status: http.StatusTooManyRequests,
 				msg:    `{"error":{"code":429,"message":"You have exhausted your quota.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`,
 			},
-			want: true,
+			want: false,
 		},
 		{
-			name: "allow_google_insufficient_g1_credits_429",
+			name: "reject_terminal_google_insufficient_g1_credits_429",
 			err: issue7658StatusErr{
 				status: http.StatusTooManyRequests,
 				msg:    `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INSUFFICIENT_G1_CREDITS_BALANCE"}]}}`,
 			},
-			want: true,
+			want: false,
 		},
 		{
 			name: "allow_long_rate_limit_exceeded_429",
@@ -902,7 +902,7 @@ func TestAntigravityCreditsExecuteStream_FirstChunkTOSReturnsDirectError(t *test
 				}, nil
 			}
 
-			res, errRun := manager.ExecuteStream(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+			res, errRun := manager.ExecuteStream(WithAntigravityCredits(context.Background()), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
 			if errRun == nil {
 				t.Fatalf("ExecuteStream() returned nil error (streamResult=%v), want direct error so HTTP bootstrap retries do not replay", res)
 			}
@@ -911,6 +911,9 @@ func TestAntigravityCreditsExecuteStream_FirstChunkTOSReturnsDirectError(t *test
 			}
 			if calls := exec.CreditsCalls(); len(calls) != 1 || calls[0] != authIDs[0] {
 				t.Fatalf("creditsCalls = %v, want [%s]", calls, authIDs[0])
+			}
+			if calls := exec.NormalCalls(); len(calls) != 0 {
+				t.Fatalf("normalCalls = %v, want none with explicit credits", calls)
 			}
 		})
 	}
@@ -1266,9 +1269,9 @@ func TestShouldAttemptAntigravityCreditsFallback_PlainTextRateLimitCounterexampl
 			want: false,
 		},
 		{
-			name: "allow_plain_quota_exhausted_long_reset",
+			name: "reject_terminal_plain_quota_exhausted_long_reset",
 			err:  &Error{HTTPStatus: http.StatusTooManyRequests, Message: "QUOTA_EXHAUSTED: Resets in 140h36m"},
-			want: true,
+			want: false,
 		},
 		{
 			name: "reject_plain_unable_to_check_quota",
@@ -1276,9 +1279,9 @@ func TestShouldAttemptAntigravityCreditsFallback_PlainTextRateLimitCounterexampl
 			want: false,
 		},
 		{
-			name: "allow_json_daily_quota_exhausted_message_only",
+			name: "reject_terminal_json_daily_quota_exhausted_message_only",
 			err:  &Error{HTTPStatus: http.StatusTooManyRequests, Message: `{"error":{"code":429,"message":"daily quota exhausted"}}`},
-			want: true,
+			want: false,
 		},
 		{
 			name: "reject_json_metadata_note_quota_exhausted",
@@ -1291,13 +1294,13 @@ func TestShouldAttemptAntigravityCreditsFallback_PlainTextRateLimitCounterexampl
 			want: false,
 		},
 		{
-			name: "allow_json_structured_rate_limit_exceeded_code_with_long_retry_after",
+			name: "reject_terminal_quota_message_despite_rate_limit_code_and_long_retry_after",
 			err: issue7658StatusErr{
 				status:     http.StatusTooManyRequests,
 				msg:        `{"error":{"code":"rate_limit_exceeded","message":"Quota exceeded"}}`,
 				retryAfter: &longTenMin,
 			},
-			want: true,
+			want: false,
 		},
 		{
 			name: "reject_json_quota_code_with_rate_limit_type_despite_quota_message",

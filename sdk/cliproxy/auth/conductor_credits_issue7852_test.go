@@ -38,7 +38,7 @@ func (e *issue7852CreditsExecutor) Execute(ctx context.Context, auth *Auth, req 
 	e.executeCalls = append(e.executeCalls, obs)
 	e.mu.Unlock()
 	if !obs.creditsRequested {
-		return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+		return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
 	}
 	return cliproxyexecutor.Response{Payload: []byte("credits-ok:" + auth.ID + ":" + req.Model)}, nil
 }
@@ -239,7 +239,7 @@ func TestManager_Execute_AntigravityCreditsFallbackCanonicalSessionParity_Issue7
 	}
 
 	if len(exec.executeCalls) != 2 {
-		t.Fatalf("executeCalls = %d, want 2 (initial quota failure + credits fallback)", len(exec.executeCalls))
+		t.Fatalf("executeCalls = %d, want 2 (initial capacity failure + credits fallback)", len(exec.executeCalls))
 	}
 	normalCall := exec.executeCalls[0]
 	creditsCall := exec.executeCalls[1]
