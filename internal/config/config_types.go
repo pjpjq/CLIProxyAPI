@@ -986,6 +986,11 @@ type CodexModel struct {
 	// When enabled, compaction_trigger items also use local summary compaction.
 	IsCompat bool `yaml:"is-compat,omitempty" json:"is-compat,omitempty"`
 
+	// MaxInputModelTurns limits contiguous model-output turn groups replayed in
+	// one upstream Responses input payload. When exceeded, CPA folds older history into a
+	// lossy local transcript before sending the request upstream. Zero disables it.
+	MaxInputModelTurns int `yaml:"max-input-model-turns,omitempty" json:"max-input-model-turns,omitempty"`
+
 	// SupportConfigurationUpdate enables configuration_update for this API-key model.
 	// It defaults to false, independently of the built-in OAuth model catalog.
 	SupportConfigurationUpdate bool `yaml:"support-configuration-update,omitempty" json:"support-configuration-update,omitempty"`
@@ -1002,6 +1007,9 @@ func (m CodexModel) GetDisplayName() string   { return m.DisplayName }
 func (m CodexModel) GetMaxContextLength() int { return m.MaxContextLength }
 func (m CodexModel) GetForceMapping() bool    { return m.ForceMapping }
 func (m CodexModel) GetIsCompat() bool        { return m.IsCompat }
+func (m CodexModel) GetMaxInputModelTurns() int {
+	return m.MaxInputModelTurns
+}
 
 func (m CodexModel) GetThinking() *registry.ThinkingSupport { return m.Thinking }
 
@@ -1128,6 +1136,9 @@ type OpenAICompatibility struct {
 
 	// BaseURL is the base URL for the external OpenAI-compatible API endpoint.
 	BaseURL string `yaml:"base-url" json:"base-url"`
+
+	// WireAPI selects the upstream OpenAI wire protocol when supported.
+	WireAPI string `yaml:"wire-api,omitempty" json:"wire-api,omitempty"`
 
 	// APIKeyEntries defines API keys with optional per-key proxy configuration.
 	APIKeyEntries []OpenAICompatibilityAPIKey `yaml:"api-key-entries,omitempty" json:"api-key-entries,omitempty"`
