@@ -3385,24 +3385,25 @@ func TestAntigravity403FallbackHonorsAICodeEnabledCreditsFilterE2E(t *testing.T)
 
 	const denial = `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`
 	var v1AlphaBody []byte
-	var totalCalls atomic.Int32
+	var tokenCalls, quotaCalls atomic.Int32
 	var deny atomic.Bool
 	deny.Store(true)
 	var v1AlphaCalls, v1InternalCalls atomic.Int32
 	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		totalCalls.Add(1)
 		var body []byte
 		if req.Body != nil {
 			body, _ = io.ReadAll(req.Body)
 		}
 		switch req.URL.String() {
 		case "https://oauth2.googleapis.com/token":
+			tokenCalls.Add(1)
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
 				Body:       io.NopCloser(strings.NewReader(`{"access_token":"aicode-403-filter-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
 			}, nil
 		case "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus":
+			quotaCalls.Add(1)
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -3455,6 +3456,18 @@ func TestAntigravity403FallbackHonorsAICodeEnabledCreditsFilterE2E(t *testing.T)
 			"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
 		},
 	}
+	t.Cleanup(func() { cliproxyauth.EvictAntigravityCreditsHint(auth.ID) })
+	// A fresh balance makes credit suppression observable without a background quota probe.
+	cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{
+		Known:           true,
+		Available:       true,
+		CreditAmount:    100,
+		MinCreditAmount: 10,
+		UpdatedAt:       time.Now(),
+	})
+	if hint, ok := cliproxyauth.GetAntigravityCreditsHintForAuth(auth); !ok || !hint.Available || hint.CreditAmount != 100 || hint.MinCreditAmount != 10 || !cliproxyauth.IsAntigravityCreditsHintFresh(hint, time.Now()) {
+		t.Fatalf("credits fixture = (%+v, %v), want fresh available balance 100 with minimum 10", hint, ok)
+	}
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
 	ctx = cliproxyauth.WithAntigravityCredits(ctx)
 
@@ -3471,8 +3484,8 @@ func TestAntigravity403FallbackHonorsAICodeEnabledCreditsFilterE2E(t *testing.T)
 	if !errors.As(errExec, &refusal) || refusal.StatusCode() != http.StatusForbidden || errExec.Error() != denial {
 		t.Errorf("first Execute() error = %v, want original 403 denial", errExec)
 	}
-	if totalCalls.Load() != 3 || v1AlphaCalls.Load() != 1 || v1InternalCalls.Load() != 0 {
-		t.Errorf("calls total=%d v1alpha=%d v1internal=%d, want 3/1/0 (token, quota, denial)", totalCalls.Load(), v1AlphaCalls.Load(), v1InternalCalls.Load())
+	if tokenCalls.Load() != 1 || v1AlphaCalls.Load() != 1 || v1InternalCalls.Load() != 0 || quotaCalls.Load() != 0 {
+		t.Errorf("calls token=%d v1alpha=%d v1internal=%d quota=%d, want 1/1/0/0 with fresh credits", tokenCalls.Load(), v1AlphaCalls.Load(), v1InternalCalls.Load(), quotaCalls.Load())
 	}
 
 	// A separate authorized request must still apply the configured payload rules.
@@ -3498,24 +3511,25 @@ func TestAntigravity403FallbackHonorsOverrideAICodeEnabledCreditsEmptyE2E(t *tes
 	var mu sync.Mutex
 	const denial = `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`
 	var v1AlphaBody []byte
-	var totalCalls atomic.Int32
+	var tokenCalls, quotaCalls atomic.Int32
 	var deny atomic.Bool
 	deny.Store(true)
 	var v1AlphaCalls, v1InternalCalls atomic.Int32
 	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		totalCalls.Add(1)
 		var body []byte
 		if req.Body != nil {
 			body, _ = io.ReadAll(req.Body)
 		}
 		switch req.URL.String() {
 		case "https://oauth2.googleapis.com/token":
+			tokenCalls.Add(1)
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
 				Body:       io.NopCloser(strings.NewReader(`{"access_token":"aicode-403-override-empty-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
 			}, nil
 		case "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus":
+			quotaCalls.Add(1)
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -3576,6 +3590,18 @@ func TestAntigravity403FallbackHonorsOverrideAICodeEnabledCreditsEmptyE2E(t *tes
 			"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
 		},
 	}
+	t.Cleanup(func() { cliproxyauth.EvictAntigravityCreditsHint(auth.ID) })
+	// A fresh balance makes credit suppression observable without a background quota probe.
+	cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{
+		Known:           true,
+		Available:       true,
+		CreditAmount:    100,
+		MinCreditAmount: 10,
+		UpdatedAt:       time.Now(),
+	})
+	if hint, ok := cliproxyauth.GetAntigravityCreditsHintForAuth(auth); !ok || !hint.Available || hint.CreditAmount != 100 || hint.MinCreditAmount != 10 || !cliproxyauth.IsAntigravityCreditsHintFresh(hint, time.Now()) {
+		t.Fatalf("credits fixture = (%+v, %v), want fresh available balance 100 with minimum 10", hint, ok)
+	}
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
 	paidCtx := cliproxyauth.WithAntigravityCredits(ctx)
 
@@ -3592,8 +3618,8 @@ func TestAntigravity403FallbackHonorsOverrideAICodeEnabledCreditsEmptyE2E(t *tes
 	if !errors.As(errExec, &refusal) || refusal.StatusCode() != http.StatusForbidden || errExec.Error() != denial {
 		t.Errorf("first Execute() error = %v, want original 403 denial", errExec)
 	}
-	if totalCalls.Load() != 3 || v1AlphaCalls.Load() != 1 || v1InternalCalls.Load() != 0 {
-		t.Errorf("calls total=%d v1alpha=%d v1internal=%d, want 3/1/0 (token, quota, denial)", totalCalls.Load(), v1AlphaCalls.Load(), v1InternalCalls.Load())
+	if tokenCalls.Load() != 1 || v1AlphaCalls.Load() != 1 || v1InternalCalls.Load() != 0 || quotaCalls.Load() != 0 {
+		t.Errorf("calls token=%d v1alpha=%d v1internal=%d quota=%d, want 1/1/0/0 with fresh credits", tokenCalls.Load(), v1AlphaCalls.Load(), v1InternalCalls.Load(), quotaCalls.Load())
 	}
 
 	// A separate authorized request must still apply the configured payload rules.
@@ -3631,24 +3657,25 @@ func TestAntigravity403FallbackHonorsFilterAICodeEnabledCreditsIndexZeroE2E(t *t
 	var mu sync.Mutex
 	const denial = `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`
 	var v1AlphaBody []byte
-	var totalCalls atomic.Int32
+	var tokenCalls, quotaCalls atomic.Int32
 	var deny atomic.Bool
 	deny.Store(true)
 	var v1AlphaCalls, v1InternalCalls atomic.Int32
 	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		totalCalls.Add(1)
 		var body []byte
 		if req.Body != nil {
 			body, _ = io.ReadAll(req.Body)
 		}
 		switch req.URL.String() {
 		case "https://oauth2.googleapis.com/token":
+			tokenCalls.Add(1)
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
 				Body:       io.NopCloser(strings.NewReader(`{"access_token":"aicode-403-filter-idx0-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
 			}, nil
 		case "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus":
+			quotaCalls.Add(1)
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -3703,6 +3730,18 @@ func TestAntigravity403FallbackHonorsFilterAICodeEnabledCreditsIndexZeroE2E(t *t
 			"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
 		},
 	}
+	t.Cleanup(func() { cliproxyauth.EvictAntigravityCreditsHint(auth.ID) })
+	// A fresh balance makes credit suppression observable without a background quota probe.
+	cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{
+		Known:           true,
+		Available:       true,
+		CreditAmount:    100,
+		MinCreditAmount: 10,
+		UpdatedAt:       time.Now(),
+	})
+	if hint, ok := cliproxyauth.GetAntigravityCreditsHintForAuth(auth); !ok || !hint.Available || hint.CreditAmount != 100 || hint.MinCreditAmount != 10 || !cliproxyauth.IsAntigravityCreditsHintFresh(hint, time.Now()) {
+		t.Fatalf("credits fixture = (%+v, %v), want fresh available balance 100 with minimum 10", hint, ok)
+	}
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
 	ctx = cliproxyauth.WithAntigravityCredits(ctx)
 
@@ -3719,8 +3758,8 @@ func TestAntigravity403FallbackHonorsFilterAICodeEnabledCreditsIndexZeroE2E(t *t
 	if !errors.As(errExec, &refusal) || refusal.StatusCode() != http.StatusForbidden || errExec.Error() != denial {
 		t.Errorf("first Execute() error = %v, want original 403 denial", errExec)
 	}
-	if totalCalls.Load() != 3 || v1AlphaCalls.Load() != 1 || v1InternalCalls.Load() != 0 {
-		t.Errorf("calls total=%d v1alpha=%d v1internal=%d, want 3/1/0 (token, quota, denial)", totalCalls.Load(), v1AlphaCalls.Load(), v1InternalCalls.Load())
+	if tokenCalls.Load() != 1 || v1AlphaCalls.Load() != 1 || v1InternalCalls.Load() != 0 || quotaCalls.Load() != 0 {
+		t.Errorf("calls token=%d v1alpha=%d v1internal=%d quota=%d, want 1/1/0/0 with fresh credits", tokenCalls.Load(), v1AlphaCalls.Load(), v1InternalCalls.Load(), quotaCalls.Load())
 	}
 
 	// A separate authorized request must still apply the configured payload rules.
@@ -3902,24 +3941,25 @@ func TestAntigravity403FallbackPreservesConditionalExistPaidCreditsSuppressionE2
 	var mu sync.Mutex
 	const denial = `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}`
 	var v1AlphaBody []byte
-	var totalCalls atomic.Int32
+	var tokenCalls, quotaCalls atomic.Int32
 	var deny atomic.Bool
 	deny.Store(true)
 	var v1AlphaCalls, v1InternalCalls atomic.Int32
 	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		totalCalls.Add(1)
 		var body []byte
 		if req.Body != nil {
 			body, _ = io.ReadAll(req.Body)
 		}
 		switch req.URL.String() {
 		case "https://oauth2.googleapis.com/token":
+			tokenCalls.Add(1)
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
 				Body:       io.NopCloser(strings.NewReader(`{"access_token":"aicode-403-cond-exist-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
 			}, nil
 		case "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus":
+			quotaCalls.Add(1)
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -3987,6 +4027,18 @@ func TestAntigravity403FallbackPreservesConditionalExistPaidCreditsSuppressionE2
 			"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
 		},
 	}
+	t.Cleanup(func() { cliproxyauth.EvictAntigravityCreditsHint(auth.ID) })
+	// A fresh balance makes credit suppression observable without a background quota probe.
+	cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{
+		Known:           true,
+		Available:       true,
+		CreditAmount:    100,
+		MinCreditAmount: 10,
+		UpdatedAt:       time.Now(),
+	})
+	if hint, ok := cliproxyauth.GetAntigravityCreditsHintForAuth(auth); !ok || !hint.Available || hint.CreditAmount != 100 || hint.MinCreditAmount != 10 || !cliproxyauth.IsAntigravityCreditsHintFresh(hint, time.Now()) {
+		t.Fatalf("credits fixture = (%+v, %v), want fresh available balance 100 with minimum 10", hint, ok)
+	}
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
 	ctx = cliproxyauth.WithAntigravityCredits(ctx)
 	cliproxyauth.StoreAntigravityModelCatalogFull(ctx, auth, map[string]string{"gemini-2.5-pro": "MODEL_GEMINI_25_PRO"}, nil, nil, nil, nil, &cliproxyauth.AntigravityAICodeCatalogMetadata{
@@ -4007,8 +4059,8 @@ func TestAntigravity403FallbackPreservesConditionalExistPaidCreditsSuppressionE2
 	if !errors.As(errExec, &refusal) || refusal.StatusCode() != http.StatusForbidden || errExec.Error() != denial {
 		t.Errorf("first Execute() error = %v, want original 403 denial", errExec)
 	}
-	if totalCalls.Load() != 3 || v1AlphaCalls.Load() != 1 || v1InternalCalls.Load() != 0 {
-		t.Errorf("calls total=%d v1alpha=%d v1internal=%d, want 3/1/0 (token, quota, denial)", totalCalls.Load(), v1AlphaCalls.Load(), v1InternalCalls.Load())
+	if tokenCalls.Load() != 1 || v1AlphaCalls.Load() != 1 || v1InternalCalls.Load() != 0 || quotaCalls.Load() != 0 {
+		t.Errorf("calls token=%d v1alpha=%d v1internal=%d quota=%d, want 1/1/0/0 with fresh credits", tokenCalls.Load(), v1AlphaCalls.Load(), v1InternalCalls.Load(), quotaCalls.Load())
 	}
 
 	// A separate authorized request must still apply the configured payload rules.
