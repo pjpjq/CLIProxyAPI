@@ -3129,14 +3129,14 @@ func (s *Service) refreshAntigravityModels(ctx context.Context) {
 	s.cfgMu.RLock()
 	aicodeMode := resolveAntigravityAICodeModeWithConfig(s.cfg)
 	s.cfgMu.RUnlock()
-	for _, auth := range s.coreManager.List() {
+	for _, auth := range s.coreManager.ListModelRefreshCandidates("antigravity") {
 		if ctx.Err() != nil {
 			return
 		}
 		if auth == nil || shouldSkipAntigravityModelProbe(auth, antigravityNowFunc()) || !strings.EqualFold(auth.Provider, "antigravity") {
 			continue
 		}
-		snapshot := auth.Clone()
+		snapshot := auth
 		key := s.antigravityCapabilityKey(snapshot)
 		routeFP := s.antigravitySnapshotRouteFingerprint(snapshot)
 		token, _ := snapshot.Metadata["access_token"].(string)
@@ -3172,7 +3172,7 @@ func (s *Service) nextAntigravityModelRefreshDelay() time.Duration {
 	if s == nil || s.coreManager == nil || s.antigravityHomeEnabled() {
 		return antigravityRefreshScanInterval
 	}
-	for _, auth := range s.coreManager.List() {
+	for _, auth := range s.coreManager.ListModelRefreshCandidates("antigravity") {
 		if auth == nil || shouldSkipAntigravityModelProbe(auth, now) || !strings.EqualFold(auth.Provider, "antigravity") {
 			continue
 		}
