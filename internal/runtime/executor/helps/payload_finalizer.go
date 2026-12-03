@@ -100,6 +100,7 @@ func newPayloadFinalizer(cfg *config.Config, executor, model, protocol, root str
 							probe.filteredPaths = append(probe.filteredPaths, filteredPath)
 						}
 					}
+					applyConfiguredCodexInputTurnGuardDoc(cfg, auth, model, probe.doc)
 					applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg, executor, model, protocol, opts.SourceFormat.String(), root, probe.doc, source, requestedModel, requestPath, headers, auth, sourceModels, hooks)
 					if formatCallback != nil {
 						formatCallback(strings.Clone(strings.TrimSpace(probe.doc.Get(buildPayloadPath(root, "response_format")).String())))
@@ -109,9 +110,10 @@ func newPayloadFinalizer(cfg *config.Config, executor, model, protocol, root str
 			}
 		}
 		doc := ojson.NewDoc(body)
-		_, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, executor, model, protocol, opts.SourceFormat.String(), root, doc, source, requestedModel, requestPath, headers, auth, sourceModels)
+		guardMutated := applyConfiguredCodexInputTurnGuardDoc(cfg, auth, model, doc)
+		_, payloadMutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, executor, model, protocol, opts.SourceFormat.String(), root, doc, source, requestedModel, requestPath, headers, auth, sourceModels)
 		out := body
-		if mutated {
+		if guardMutated || payloadMutated {
 			out = doc.Bytes()
 		}
 		if formatCallback != nil {
