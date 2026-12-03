@@ -233,6 +233,8 @@ func TestResponsesWebsocketUpstream502OverloadExposesErrorRetryAfterAndCloseFram
 					_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp-overload-1","status":"in_progress","output":[]}}`))
 				}
 				_ = c.WriteMessage(websocket.TextMessage, []byte(issue8663OverloadWSFrame))
+				_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+				_, _, _ = c.ReadMessage()
 			}))
 			t.Cleanup(upstream.Close)
 
