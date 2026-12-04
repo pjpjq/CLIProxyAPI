@@ -276,11 +276,14 @@ func shouldRecordCanceledUpstreamError(provider string, err error) bool {
 // response to the same upstream error. Plain client cancellations are not
 // recorded.
 func (m *Manager) recordCanceledUpstreamCooldown(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, opts cliproxyexecutor.Options, err error, ephemeral bool, executionSeq uint64) {
+	if !shouldRecordCanceledUpstreamError(provider, err) {
+		return
+	}
 	m.recordCanceledUpstreamCooldownWithStateOnly(ctx, auth, provider, resultModel, routeModel, opts, err, ephemeral, executionSeq, false)
 }
 
 func (m *Manager) recordCanceledUpstreamCooldownWithStateOnly(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, opts cliproxyexecutor.Options, err error, ephemeral bool, executionSeq uint64, stateOnly bool) {
-	if m == nil || auth == nil || !shouldRecordCanceledUpstreamError(provider, err) {
+	if m == nil || auth == nil {
 		return
 	}
 	retryAfter := retryAfterFromError(err)
@@ -318,7 +321,8 @@ func (m *Manager) drainCanceledStreamChunks(
 		return false
 	}
 	tryRecord := func(err error) bool {
-		if err == nil || !shouldRecordCanceledUpstreamError(provider, err) {
+		// A late classified 502 is still accounted for without holding the client stream open.
+		if !shouldRecordCanceledUpstreamError(provider, err) && !isClassifiedBadGateway(err) {
 			return false
 		}
 		recordSeq := executionSeq
@@ -413,6 +417,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 		}
 		emit := func(chunk cliproxyexecutor.StreamChunk) bool {
 			if chunk.Err != nil && !failed {
+				resultCtx := ctx
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					if shouldRecordCanceledUpstreamError(provider, chunk.Err) {
 						if outcomeState.CompareAndSwap(streamOutcomeNone, streamOutcomeFailure) {
@@ -422,8 +427,12 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 						return false
 					}
 					if !isRequestScopedError(chunk.Err) {
-						failed = true
-						return false
+						// A classified upstream 502 may arrive after its SSE error caused cancellation.
+						if !isClassifiedBadGateway(chunk.Err) {
+							failed = true
+							return false
+						}
+						resultCtx = context.WithoutCancel(ctx)
 					}
 				}
 				failed = true
@@ -436,7 +445,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 				result.CredentialScope = isCredentialScopedError(chunk.Err)
 				applyRequestScopedActionToResult(chunk.Err, action, okAction, &result)
 				if outcomeState.CompareAndSwap(streamOutcomeNone, streamOutcomeFailure) {
-					m.recordExecutionResult(ctx, result, auth, ephemeralResult)
+					m.recordExecutionResult(resultCtx, result, auth, ephemeralResult)
 				}
 				poolProviders := routeProvidersFromContext(ctx)
 				if len(poolProviders) == 0 && strings.TrimSpace(provider) != "" {
