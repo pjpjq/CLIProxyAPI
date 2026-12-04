@@ -1336,7 +1336,7 @@ func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, aut
 	if opts.RequestAfterAuthInterceptor == nil {
 		return req, opts, verifyAntigravityRequestCredential(ctx, provider, auth, true)
 	}
-	toFormat := requestToFormat(provider, executor, req, opts)
+	toFormat := requestToFormatWithAuth(provider, executor, auth, req, opts)
 	resp := opts.RequestAfterAuthInterceptor(ctx, cliproxyexecutor.RequestAfterAuthInterceptRequest{
 		SourceFormat:   opts.SourceFormat,
 		ToFormat:       toFormat,

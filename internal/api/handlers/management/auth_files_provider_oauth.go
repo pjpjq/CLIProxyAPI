@@ -1886,6 +1886,7 @@ type savedPluginRecordRollback struct {
 	hadFileDerivedAuth bool
 	prevAuth           *coreauth.Auth
 	record             *coreauth.Auth
+	poolSave           *sdkAuth.PooledFileSave
 }
 
 func (h *Handler) candidatePluginRecordPath(record *coreauth.Auth) string {
@@ -1919,7 +1920,9 @@ func (h *Handler) savePluginLoginRecords(ctx context.Context, records []*coreaut
 	for _, record := range records {
 		var rb savedPluginRecordRollback
 		candidatePath := h.candidatePluginRecordPath(record)
-		if candidatePath != "" {
+		ctxSave, poolSave := h.observePooledPluginSave(ctx)
+		rb.poolSave = poolSave
+		if candidatePath != "" && rb.poolSave == nil {
 			prevBytes, errRead := os.ReadFile(candidatePath)
 			if errRead == nil {
 				rb.existedOnDisk = true
@@ -1951,7 +1954,7 @@ func (h *Handler) savePluginLoginRecords(ctx context.Context, records []*coreaut
 				}
 			}
 		}
-		savedPath, errSave := h.saveTokenRecord(ctx, record)
+		savedPath, errSave := h.saveTokenRecord(ctxSave, record)
 		rb.savedPath = strings.TrimSpace(savedPath)
 		rb.diskPath = firstNonEmpty(rb.savedPath, candidatePath)
 		rb.record = record
@@ -1960,7 +1963,8 @@ func (h *Handler) savePluginLoginRecords(ctx context.Context, records []*coreaut
 				rb.savedDiskBytes = rawer.RawJSON()
 			}
 		}
-		if rb.savedPath != "" || rb.existedOnDisk || rb.hadRuntimeAuth {
+		rb.finalizePooledSave()
+		if rb.savedPath != "" || rb.existedOnDisk || rb.hadRuntimeAuth || rb.poolSave != nil {
 			rollbacks = append(rollbacks, rb)
 		}
 		if errSave != nil {
@@ -2200,7 +2204,11 @@ func (h *Handler) rollbackSavedPluginLoginRecords(ctx context.Context, rollbacks
 				if currFP != "" && currFP != authGrantFingerprint(rb.record) && currFP != authGrantFingerprint(rb.prevAuth) {
 					return errPluginRollbackSuperseded
 				}
-				if rb.existedOnDisk && diskPath != "" {
+				if rb.poolSave != nil {
+					if !rb.rollbackPooledRecord() {
+						return errPluginRollbackSuperseded
+					}
+				} else if rb.existedOnDisk && diskPath != "" {
 					currentBytes, errRead := os.ReadFile(diskPath)
 					if errRead != nil {
 						return errPluginRollbackSuperseded
@@ -2260,7 +2268,12 @@ func (h *Handler) rollbackSavedPluginLoginRecords(ctx context.Context, rollbacks
 						}
 					}
 					if !diskHandled {
-						if rb.existedOnDisk && diskPath != "" {
+						if rb.poolSave != nil {
+							if !rb.rollbackPooledRecord() {
+								superseded = true
+								return false
+							}
+						} else if rb.existedOnDisk && diskPath != "" {
 							if currentBytes, errRead := os.ReadFile(diskPath); errRead == nil {
 								matchesSaved := len(rb.savedDiskBytes) == 0 || jsonPayloadsEqualOrBytesEqual(currentBytes, rb.savedDiskBytes)
 								if !matchesSaved && !jsonPayloadsEqualOrBytesEqual(currentBytes, rb.prevDiskBytes) {
@@ -2297,7 +2310,11 @@ func (h *Handler) rollbackSavedPluginLoginRecords(ctx context.Context, rollbacks
 		}
 
 		diskSuperseded := false
-		if rb.existedOnDisk && diskPath != "" {
+		if rb.poolSave != nil {
+			if !rb.rollbackPooledRecord() {
+				diskSuperseded = true
+			}
+		} else if rb.existedOnDisk && diskPath != "" {
 			currentBytes, errRead := os.ReadFile(diskPath)
 			if errRead == nil {
 				matchesSaved := len(rb.savedDiskBytes) == 0 || jsonPayloadsEqualOrBytesEqual(currentBytes, rb.savedDiskBytes)

@@ -230,6 +230,12 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 	out := make(chan cliproxyexecutor.StreamChunk)
 	streamStart := time.Now()
 	go func() {
+		var drainCanceled func()
+		defer func() {
+			if drainCanceled != nil {
+				drainCanceled()
+			}
+		}()
 		var failed bool
 		var sawCompleted bool
 		var sawIncomplete bool
@@ -272,6 +278,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 		}
 		emit := func(chunk cliproxyexecutor.StreamChunk) bool {
 			if chunk.Err != nil && !failed {
+				resultCtx := ctx
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					if retryAfterFromError(chunk.Err) != nil {
 						m.recordCanceledUpstreamCooldown(ctx, auth, provider, resultModel, routeModel, opts, chunk.Err, ephemeralResult, executionSeq)
@@ -279,8 +286,12 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 						return false
 					}
 					if !isRequestScopedError(chunk.Err) {
-						failed = true
-						return false
+						// A classified upstream 502 may arrive after its SSE error caused cancellation.
+						if !isClassifiedBadGateway(chunk.Err) {
+							failed = true
+							return false
+						}
+						resultCtx = context.WithoutCancel(ctx)
 					}
 				}
 				failed = true
@@ -292,7 +303,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 				result.RetryAfter = retryAfterFromError(chunk.Err)
 				result.CredentialScope = isCredentialScopedError(chunk.Err)
 				applyRequestScopedActionToResult(chunk.Err, action, okAction, &result)
-				m.recordExecutionResult(ctx, result, auth, ephemeralResult)
+				m.recordExecutionResult(resultCtx, result, auth, ephemeralResult)
 				poolProviders := routeProvidersFromContext(ctx)
 				if len(poolProviders) == 0 && strings.TrimSpace(provider) != "" {
 					poolProviders = []string{provider}
@@ -375,7 +386,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 				if cancelAttempt != nil {
 					cancelAttempt()
 				}
-				discardStreamChunks(remaining)
+				drainCanceled = discardOrDrainCanceledStream(ctx, remaining, failed, &forward, emit)
 				return
 			}
 		}
@@ -395,7 +406,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 						if cancelAttempt != nil {
 							cancelAttempt()
 						}
-						discardStreamChunks(remaining)
+						drainCanceled = discardOrDrainCanceledStream(ctx, remaining, failed, &forward, emit)
 						return
 					case chunk, open = <-remaining:
 					}
@@ -413,7 +424,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 				if cancelAttempt != nil {
 					cancelAttempt()
 				}
-				discardStreamChunks(remaining)
+				drainCanceled = discardOrDrainCanceledStream(ctx, remaining, failed, &forward, emit)
 				return
 			}
 		}
