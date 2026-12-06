@@ -266,7 +266,7 @@ func shouldRecordCanceledUpstreamError(provider string, err error) bool {
 	if retryAfterFromError(err) != nil {
 		return true
 	}
-	return isConfirmedCanceledTerminalCredentialError(provider, err)
+	return isConfirmedCanceledTerminalCredentialError(provider, err) || isClassifiedBadGateway(err)
 }
 
 // recordCanceledUpstreamCooldown keeps an upstream-confirmed cooldown or
