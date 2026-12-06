@@ -31,6 +31,7 @@ func (*terminalCodexHomeDispatcher) AbortAmbiguousDispatch() {}
 func TestHomeCodexTerminalStreamFailureUsesFreshDispatchOnNextRequest(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	var connections atomic.Int32
+	streamStarted := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, errUpgrade := upgrader.Upgrade(w, r, nil)
 		if errUpgrade != nil {
@@ -43,6 +44,8 @@ func TestHomeCodexTerminalStreamFailureUsesFreshDispatchOnNextRequest(t *testing
 		}
 		if connections.Add(1) == 1 {
 			_ = conn.WriteJSON(map[string]any{"type": "response.created", "response": map[string]any{"id": "response-1"}})
+			// Exercise a started stream instead of racing bootstrap cancellation and redispatch.
+			<-streamStarted
 			_ = conn.WriteJSON(map[string]any{"type": "error", "status": http.StatusBadGateway, "error": map[string]any{"message": "terminal failure"}})
 		} else {
 			_ = conn.WriteJSON(map[string]any{"type": "response.completed", "response": map[string]any{"id": "response-2", "output": []any{}}})
@@ -81,6 +84,7 @@ func TestHomeCodexTerminalStreamFailureUsesFreshDispatchOnNextRequest(t *testing
 	request := cliproxyexecutor.Request{Model: "gpt-5-codex", Payload: []byte(`{"model":"gpt-5-codex","input":[]}`)}
 
 	first, errFirst := manager.ExecuteStream(ctx, []string{"codex"}, request, opts)
+	close(streamStarted)
 	if errFirst != nil {
 		t.Fatalf("first ExecuteStream() error = %v", errFirst)
 	}
