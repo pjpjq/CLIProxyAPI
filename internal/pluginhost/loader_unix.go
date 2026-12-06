@@ -128,6 +128,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi/v2/native"
@@ -553,8 +554,13 @@ func probePluginLibrary(sourcePath, loadPath string) error {
 		return fmt.Errorf("dlopen %s: preflight probe failed: %w", sourcePath, errStart)
 	}
 	errRun := cmd.Wait()
-	_ = stderrReader.Close()
-	<-stderrDone
+	select {
+	case <-stderrDone:
+		_ = stderrReader.Close()
+	case <-time.After(200 * time.Millisecond):
+		_ = stderrReader.Close()
+		<-stderrDone
+	}
 
 	statusBytes, _ := os.ReadFile(statusPath)
 	statusText := strings.TrimSpace(string(statusBytes))

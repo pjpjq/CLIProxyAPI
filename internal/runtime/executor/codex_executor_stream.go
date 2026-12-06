@@ -97,7 +97,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		return nil, err
 	}
 
-	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts, auth))
+	payloadCtx := helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts, auth))
 	_ = doc.Delete("previous_response_id")
 	normalizeCodexHTTPOptionsDoc(doc, true)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
@@ -137,13 +137,15 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		inputItems = nil
 	}
 	url := strings.TrimSuffix(baseURL, "/") + "/responses"
-	httpReq, upstreamBody, err := e.cacheHelperDocWithInputItems(ctx, from, url, req, doc, inputItems, auth, opts.Headers)
+	httpReq, upstreamBody, err := e.cacheHelperDocWithInputItems(payloadCtx, from, url, req, doc, inputItems, auth, opts.Headers)
 	if err != nil {
 		return nil, err
 	}
 	if errFinal := sessionInstructions.CheckFinal(upstreamBody); errFinal != nil {
 		return nil, errFinal
 	}
+	// The finalizer's copy of the original payload is not needed during transport or usage dispatch.
+	httpReq = httpReq.WithContext(ctx)
 	body = upstreamBody
 	upstreamModel := strings.TrimSpace(doc.Get("model").String())
 	if upstreamModel != "" && upstreamModel != baseModel {
