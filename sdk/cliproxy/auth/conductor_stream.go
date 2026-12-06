@@ -269,7 +269,7 @@ func shouldRecordCanceledUpstreamError(provider string, err error) bool {
 	if statusCodeFromError(err) == http.StatusTooManyRequests && isCredentialScopedError(err) {
 		return true
 	}
-	return isConfirmedCanceledTerminalCredentialError(provider, err)
+	return isConfirmedCanceledTerminalCredentialError(provider, err) || isClassifiedBadGateway(err)
 }
 
 // recordCanceledUpstreamCooldown keeps an upstream-confirmed cooldown or
