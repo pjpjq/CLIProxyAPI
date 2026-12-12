@@ -4,6 +4,9 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 )
 
 // IsAuthTokenPayloadKey returns true if key is a credential or token lifecycle field
@@ -11,8 +14,8 @@ import (
 func IsAuthTokenPayloadKey(key string) bool {
 	switch strings.ToLower(strings.TrimSpace(key)) {
 	case "access_token", "refresh_token", "id_token", "session_id",
-		"expired", "last_refresh", "expires_in", "timestamp",
-		"token_type", "user_code", "verification_uri", "verification_uri_complete":
+		"expired", "last_refresh", "expires_in", "timestamp", "refresh_expires_at",
+		"token_type", "user_code", "verification_uri", "verification_uri_complete", "dpop":
 		return true
 	default:
 		return false
@@ -33,15 +36,47 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 			target.Disabled = disabled
 		}
 	}
+	_, targetHadOAuthProvider := target.Metadata["oauth_provider"]
+	_, targetHadPortal := target.Metadata["portal"]
 	for k, v := range existingMap {
 		if IsAuthTokenPayloadKey(k) {
 			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(target.Provider), "antigravity") {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "scope", "aicode_scope_granted":
+				// These describe the current OAuth grant, not operator policy.
+				continue
+			case "antigravity_capability_hints":
+				if granted, known := target.Metadata["aicode_scope_granted"].(bool); known && !granted {
+					continue
+				}
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(target.Provider), "google-ultra") {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "scope":
+				continue
+			}
 		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "meta") {
 			switch CanonicalCredentialMetadataKey(k) {
 			case "api_key", "dca_token", "dca_expired", "dca_expires_at":
 				continue
 			}
+		}
+		if strings.EqualFold(strings.TrimSpace(target.Provider), "claude") {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "organization_type", "rate_limit_tier":
+				// These describe the current upstream OAuth plan, not operator policy.
+				continue
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(k), "portal") && targetHadOAuthProvider {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(k), "oauth_provider") && targetHadPortal {
+			continue
 		}
 		if _, exists := target.Metadata[k]; !exists {
 			target.Metadata[k] = v
@@ -70,7 +105,13 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 		return merged
 	}
 
+	merged.CodexRefreshPatch = updated.CodexRefreshPatch
+	if updated.antigravityOAuthLineage.grant == antigravityOAuthTokenBinding(merged) {
+		merged.antigravityOAuthLineage = updated.antigravityOAuthLineage
+	}
+
 	// 1. Refresh Lifecycle Timestamps
+	applyPreservedRejectedTokens(current, merged, true)
 	if !updated.LastRefreshedAt.IsZero() {
 		merged.LastRefreshedAt = updated.LastRefreshedAt
 	}
@@ -102,35 +143,54 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 		finalDisabled = updatedDisabled
 	}
 
+	now := time.Now()
+	activeForceUntil := effectiveAuthForceUntil(current)
+	hasActiveCredentialQuota := current.Quota.Exceeded && current.Quota.Reason == "credential_quota" && current.Quota.NextRecoverAt.After(now) && !devinQuotaObservationRestored(merged, current, now)
 	if finalDisabled {
 		merged.Disabled = true
 		merged.Status = StatusDisabled
 		merged.Metadata["disabled"] = true
+		preserveTOSViolationMetadata(current, merged)
+		preserveClaudeAccountOnHoldMetadata(current, merged)
 	} else {
 		merged.Disabled = false
 		if merged.Status == StatusDisabled {
 			merged.Status = StatusActive
 		}
 		merged.Metadata["disabled"] = false
+		hasActiveCooldown := (current.Unavailable && current.NextRetryAfter.After(now)) || current.credentialRetryAfter.After(now) || activeForceUntil.After(now)
+
+		if baseDisabled && !hasNewConcurrentError && !hasActiveCredentialQuota && !hasActiveCooldown {
+			clearTOSViolationMetadata(merged)
+			clearClaudeAccountOnHoldMetadata(merged)
+		}
 
 		if hasNewConcurrentError {
 			// A new error occurred concurrently (e.g. 503, 429, timeout). Preserve it.
-			merged.LastError = current.LastError
+			merged.LastError = cloneError(current.LastError)
 			merged.Status = current.Status
 			merged.Unavailable = current.Unavailable
 			merged.StatusMessage = current.StatusMessage
-		} else if current.Quota.Exceeded && current.Quota.Reason == "credential_quota" && current.Quota.NextRecoverAt.After(time.Now()) {
+			preserveTOSViolationMetadata(current, merged)
+			preserveClaudeAccountOnHoldMetadata(current, merged)
+		} else if hasActiveCredentialQuota {
 			// Preserve active credential quota
 			merged.Unavailable = current.Unavailable
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
-		} else if current.Unavailable && current.NextRetryAfter.After(time.Now()) {
+			preserveTOSViolationMetadata(current, merged)
+			preserveClaudeAccountOnHoldMetadata(current, merged)
+		} else if hasActiveCooldown {
 			// Preserve active cooldown
 			merged.Unavailable = current.Unavailable
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
-		} else if updated.Status == StatusActive || updated.Status == "" {
+			preserveTOSViolationMetadata(current, merged)
+			preserveClaudeAccountOnHoldMetadata(current, merged)
+		} else if (updated.Status == StatusActive || updated.Status == "" || (baseDisabled && !currentDisabled && updated.Status == StatusDisabled)) && (!merged.RequiresSignIn || merged.HasValidAccessToken(now)) && (merged.RejectedAccessToken == "" || authAccessToken(merged) != merged.RejectedAccessToken) {
 			// Successful refresh clears previous auth error and restores active
+			clearTOSViolationMetadata(merged)
+			clearClaudeAccountOnHoldMetadata(merged)
 			merged.Status = StatusActive
 			merged.Unavailable = false
 			merged.StatusMessage = ""
@@ -138,7 +198,36 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 		}
 	}
 
+	// 2b. Quota observations: adopt the refreshed snapshot when it is newer.
+	// Without this, executor Refresh results (e.g. Devin quota reset signals)
+	// never reach the stored auth and cannot drive scheduling. Cooldown
+	// fields stay with current so concurrent failures are never lost.
+	// The merge happens after the status branches above (they only copy
+	// scalar fields), so ordering relative to them is safe.
+	merged.Quota = mergeQuotaObservation(merged.Quota, updated.Quota)
+
+	// Preserve an active unseeded auth-level force cooldown before ModelStates
+	// mutations make len(merged.ModelStates) > 0, which would otherwise cause
+	// effectiveAuthForceUntil(merged) to drop the derived NextRetryAfter deadline.
+	if !finalDisabled && activeForceUntil.After(now) && !merged.forceCooldownSeeded && !hasActiveCredentialQuota {
+		merged.forceCooldownSeeded = true
+		merged.forceCooldownUntil = activeForceUntil
+	}
+
 	// 3. ModelStates: three-way merge to preserve concurrent cooldown/quota
+	// Independent layers follow the same current-wins rule: executor refresh
+	// results are derived from the base snapshot and never move them.
+	for model, mergedState := range merged.ModelStates {
+		if mergedState == nil {
+			continue
+		}
+		if currentState := current.ModelStates[model]; currentState != nil {
+			if currentState.credentialQuotaShadow != nil && mergedState.credentialQuotaShadow == nil {
+				mergedState.credentialQuotaShadow = currentState.credentialQuotaShadow.cloneShallow()
+			}
+			mergedState.credentialQuotaPropagated = mergedState.credentialQuotaPropagated || currentState.credentialQuotaPropagated
+		}
+	}
 	var baseModels map[string]*ModelState
 	if base != nil {
 		baseModels = base.ModelStates
@@ -155,7 +244,7 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			changedByUser := !reflect.DeepEqual(baseState, currentState)
 
 			if changedByExecutor && !changedByUser {
-				merged.ModelStates[model] = updState
+				merged.ModelStates[model] = updState.Clone()
 			}
 		}
 		if baseModels != nil {
@@ -172,6 +261,43 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 	}
 
 	return merged
+}
+
+// preserveTOSViolationMetadata restores persisted TOS violation metadata from current
+// into target when an active cooldown or disabled state prevents clearing it.
+func preserveTOSViolationMetadata(current, target *Auth) {
+	if current == nil || len(current.Metadata) == 0 || target == nil {
+		return
+	}
+	if target.Metadata == nil {
+		target.Metadata = make(map[string]any)
+	}
+	if antigravity.IsTOSViolationReason(authMetadataString(current, antigravityTOSDisabledReasonKey)) {
+		if val, exists := current.Metadata[antigravityTOSDisabledReasonKey]; exists {
+			target.Metadata[antigravityTOSDisabledReasonKey] = cloneMetadataValue(val)
+		}
+	}
+	for _, key := range []string{antigravityTOSViolationMetaKey, antigravityTOSAppealURLMetaKey, antigravityTOSAppealTextMetaKey} {
+		if val, exists := current.Metadata[key]; exists {
+			target.Metadata[key] = cloneMetadataValue(val)
+		}
+	}
+}
+
+// preserveClaudeAccountOnHoldMetadata restores the persisted account_on_hold
+// disabled_reason marker from current into target while disabled or cooling.
+func preserveClaudeAccountOnHoldMetadata(current, target *Auth) {
+	if current == nil || len(current.Metadata) == 0 || target == nil {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(authMetadataString(current, antigravityTOSDisabledReasonKey)), claudeAccountOnHoldDisabledReason) {
+		if target.Metadata == nil {
+			target.Metadata = make(map[string]any)
+		}
+		if val, exists := current.Metadata[antigravityTOSDisabledReasonKey]; exists {
+			target.Metadata[antigravityTOSDisabledReasonKey] = cloneMetadataValue(val)
+		}
+	}
 }
 
 func mergeAuthContent(base, current, updated *Auth) *Auth {
@@ -208,6 +334,34 @@ func mergeAuthContent(base, current, updated *Auth) *Auth {
 			if strings.EqualFold(strings.TrimSpace(k), "proxy_url") {
 				continue
 			}
+			if updated.CodexRefreshPatch != nil && codex.IsCodexCredentialKey(strings.ToLower(strings.TrimSpace(k))) {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(k), "siwc") {
+				siwcUpd, okUpd := v.(map[string]any)
+				if !okUpd || len(siwcUpd) == 0 {
+					continue
+				}
+				baseVal, hadInBase := baseMeta[k]
+				changedByExecutor := !hadInBase || !reflect.DeepEqual(baseVal, v)
+				if changedByExecutor {
+					mergedSIWC := make(map[string]any)
+					if curSIWC, okCur := current.Metadata[k].(map[string]any); okCur {
+						for sk, sv := range curSIWC {
+							mergedSIWC[sk] = sv
+						}
+					} else if bSIWC, okBase := baseVal.(map[string]any); okBase {
+						for sk, sv := range bSIWC {
+							mergedSIWC[sk] = sv
+						}
+					}
+					for sk, sv := range siwcUpd {
+						mergedSIWC[sk] = sv
+					}
+					merged.Metadata[k] = mergedSIWC
+				}
+				continue
+			}
 			baseVal, hadInBase := baseMeta[k]
 			currentVal, hadInCurrent := current.Metadata[k]
 
@@ -224,7 +378,8 @@ func mergeAuthContent(base, current, updated *Auth) *Auth {
 		// Deletions by executor: only delete if user didn't modify the field concurrently
 		if baseMeta != nil {
 			for k, baseVal := range baseMeta {
-				if strings.EqualFold(strings.TrimSpace(k), "proxy_url") {
+				trimmedKey := strings.ToLower(strings.TrimSpace(k))
+				if trimmedKey == "proxy_url" || trimmedKey == "siwc" || trimmedKey == "use_siwc" {
 					continue
 				}
 				if _, inUpdated := updated.Metadata[k]; !inUpdated {
@@ -236,6 +391,10 @@ func mergeAuthContent(base, current, updated *Auth) *Auth {
 				}
 			}
 		}
+	}
+
+	if updated.CodexRefreshPatch != nil {
+		merged.Metadata = updated.CodexRefreshPatch.Apply(merged.Metadata)
 	}
 
 	// 2. Storage and Runtime

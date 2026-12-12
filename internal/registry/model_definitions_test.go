@@ -1,11 +1,107 @@
 package registry
 
-import "testing"
+import (
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/MoeForge/moego/json"
+)
+
+func TestCodexConfigurationUpdateCapability(t *testing.T) {
+	// Counterexample: present in every tier without support_configuration_update.
+	const incapableModelID = "gpt-5.6-luna"
+	for _, tier := range []struct {
+		name    string
+		models  func() []*ModelInfo
+		capable []string
+	}{
+		{name: "free", models: GetCodexFreeModels, capable: []string{"gpt-6-luna"}},
+		{name: "team", models: GetCodexTeamModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "plus", models: GetCodexPlusModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "pro", models: GetCodexProModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+	} {
+		t.Run(tier.name, func(t *testing.T) {
+			byID := make(map[string]*ModelInfo)
+			for _, info := range tier.models() {
+				if info != nil {
+					byID[info.ID] = info
+				}
+			}
+			for _, id := range append([]string{incapableModelID}, tier.capable...) {
+				info := byID[id]
+				if info == nil {
+					t.Errorf("%s is missing", id)
+					continue
+				}
+				want := id != incapableModelID
+				if info.SupportConfigurationUpdate != want {
+					t.Errorf("%s configuration_update = %v, want %v", id, info.SupportConfigurationUpdate, want)
+				}
+				if cloned := cloneModelInfo(info); cloned.SupportConfigurationUpdate != want {
+					t.Errorf("%s clone configuration_update = %v, want %v", id, cloned.SupportConfigurationUpdate, want)
+				}
+				raw, errMarshal := json.Marshal(info)
+				if errMarshal != nil {
+					t.Fatal(errMarshal)
+				}
+				if strings.Contains(string(raw), "support_configuration_update") || strings.Contains(string(raw), "SupportConfigurationUpdate") {
+					t.Errorf("%s exposed configuration_update capability: %s", id, raw)
+				}
+			}
+		})
+	}
+
+	for _, tt := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "true", raw: `{"id":"test","support_configuration_update":true}`, want: true},
+		{name: "false", raw: `{"id":"test","support_configuration_update":false}`},
+		{name: "absent", raw: `{"id":"test"}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			info := ModelInfo{SupportConfigurationUpdate: true}
+			if errUnmarshal := json.Unmarshal([]byte(tt.raw), &info); errUnmarshal != nil {
+				t.Fatal(errUnmarshal)
+			}
+			if info.SupportConfigurationUpdate != tt.want {
+				t.Errorf("capability = %v, want %v", info.SupportConfigurationUpdate, tt.want)
+			}
+		})
+	}
+}
+
+func TestModelTableDecisionsDeclaration(t *testing.T) {
+	model := LookupStaticModelInfoByChannel("gpt-6-luna-decisions", "copilot")
+	if model == nil || !model.SupportsDecisions {
+		t.Fatal("missing Decisions declaration in the Copilot model table")
+	}
+	raw, err := json.Marshal(model)
+	if err != nil || strings.Contains(string(raw), "supports_decisions") {
+		t.Fatalf("ordinary model serialization: %s, %v", raw, err)
+	}
+	before := *model
+	before.SupportsDecisions = false
+	if !modelSectionChanged([]*ModelInfo{&before}, []*ModelInfo{model}) {
+		t.Fatal("catalog refresh ignored the Decisions declaration")
+	}
+}
 
 func TestGetStaticModelDefinitionsByChannelSupportsGeminiInteractions(t *testing.T) {
 	models := GetStaticModelDefinitionsByChannel("gemini-interactions")
 	if len(models) == 0 {
 		t.Fatal("GetStaticModelDefinitionsByChannel(gemini-interactions) returned no models")
+	}
+}
+
+func TestGetStaticModelDefinitionsByChannelSupportsKimiAndKimiAI(t *testing.T) {
+	for _, channel := range []string{"kimi", "kimi-ai", "kimi.ai", "kimi.com"} {
+		models := GetStaticModelDefinitionsByChannel(channel)
+		if len(models) == 0 {
+			t.Fatalf("GetStaticModelDefinitionsByChannel(%s) returned no models", channel)
+		}
 	}
 }
 
@@ -55,6 +151,28 @@ func TestWithXAIBuiltinsIncludesImage20(t *testing.T) {
 	t.Fatalf("expected xAI builtin model %s", xaiBuiltinImage20ModelID)
 }
 
+func TestWithXAIBuiltinsIncludesSpeechModels(t *testing.T) {
+	models := WithXAIBuiltins(nil)
+	found := map[string]*ModelInfo{}
+	for _, model := range models {
+		if model == nil {
+			continue
+		}
+		if model.ID == xaiBuiltinSpeechModelID || model.ID == xaiBuiltinSpeechVoiceModelID {
+			found[model.ID] = model
+		}
+	}
+	for _, id := range []string{xaiBuiltinSpeechModelID, xaiBuiltinSpeechVoiceModelID} {
+		model := found[id]
+		if model == nil {
+			t.Fatalf("expected xAI builtin model %s", id)
+		}
+		if model.OwnedBy != "xai" || model.Type != "xai" {
+			t.Fatalf("%s owned_by/type = %s/%s, want xai/xai", id, model.OwnedBy, model.Type)
+		}
+	}
+}
+
 func TestWithXAIBuiltinsIncludesVideo15GAAndPreviewAlias(t *testing.T) {
 	models := WithXAIBuiltins(nil)
 	foundGA := false
@@ -77,6 +195,94 @@ func TestWithXAIBuiltinsIncludesVideo15GAAndPreviewAlias(t *testing.T) {
 	}
 	if !foundPreviewAlias {
 		t.Fatalf("expected xAI builtin compatibility alias %s", xaiBuiltinVideo15PreviewID)
+	}
+}
+
+func TestGetXAIModelsPreservesVideo15LiteAfterCatalogRefresh(t *testing.T) {
+	const liteID = "grok-imagine-video-1.5-lite"
+	original := getModels()
+	t.Cleanup(func() {
+		modelsCatalogStore.mu.Lock()
+		modelsCatalogStore.data = original
+		modelsCatalogStore.mu.Unlock()
+	})
+
+	refreshed := *original
+	remoteModel := &ModelInfo{ID: "refreshed-xai-model", OwnedBy: "xai", Type: "xai", DisplayName: "Refreshed model"}
+	refreshed.XAI = []*ModelInfo{remoteModel}
+	payload, err := json.Marshal(&refreshed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := publishCatalogBytes(payload); err != nil {
+		t.Fatalf("publish catalog without Lite: %v", err)
+	}
+
+	models := GetXAIModels()
+	foundLite, foundRemote := false, false
+	for _, model := range models {
+		if model.ID == liteID {
+			foundLite = true
+			if model.OwnedBy != "xai" || model.Type != "xai" ||
+				!reflect.DeepEqual(model.SupportedInputModalities, []string{"text", "image"}) ||
+				!reflect.DeepEqual(model.SupportedOutputModalities, []string{"video"}) {
+				t.Fatalf("Lite lost xAI video capabilities after catalog refresh: %#v", model)
+			}
+		}
+		if model.ID == remoteModel.ID {
+			foundRemote = true
+			if !reflect.DeepEqual(model, remoteModel) {
+				t.Fatalf("refreshed model = %#v, want %#v", model, remoteModel)
+			}
+		}
+	}
+	if !foundLite || !foundRemote {
+		t.Fatalf("catalog lost Lite or refreshed model: Lite=%v, refreshed=%v", foundLite, foundRemote)
+	}
+
+	const clientID = "test-xai-lite-catalog-refresh"
+	registryRef := GetGlobalRegistry()
+	registryRef.RegisterClient(clientID, "xai", models)
+	t.Cleanup(func() { registryRef.UnregisterClient(clientID) })
+	if !registryRef.ClientSupportsModel(clientID, liteID) {
+		t.Fatal("xAI credential registration lost Lite support after catalog refresh")
+	}
+	if providers := registryRef.GetModelProviders(liteID); !reflect.DeepEqual(providers, []string{"xai"}) {
+		t.Fatalf("Lite providers = %v, want [xai]", providers)
+	}
+}
+
+func TestWithXAIBuiltinsReplacesVideo15LiteWithoutMutatingCatalog(t *testing.T) {
+	const liteID = "grok-imagine-video-1.5-lite"
+	stale := &ModelInfo{ID: liteID, DisplayName: "Stale Lite", SupportedInputModalities: []string{"text"}}
+	duplicate := &ModelInfo{ID: " GROK-IMAGINE-VIDEO-1.5-LITE ", DisplayName: "Duplicate Lite"}
+	custom := &ModelInfo{ID: "custom-xai-model", DisplayName: "Custom model"}
+	input := []*ModelInfo{stale, custom, duplicate}
+	for range 2 {
+		models := WithXAIBuiltins(input)
+		liteCount := 0
+		foundCustom := false
+		for _, model := range models {
+			if strings.EqualFold(strings.TrimSpace(model.ID), liteID) {
+				liteCount++
+				if model.ID != liteID || model.DisplayName != "Grok Imagine Video 1.5 Lite" ||
+					!reflect.DeepEqual(model.SupportedInputModalities, []string{"text", "image"}) {
+					t.Fatalf("Lite builtin did not replace stale metadata: %#v", model)
+				}
+				model.SupportedInputModalities[0] = "mutated"
+			}
+			if model.ID == custom.ID {
+				foundCustom = reflect.DeepEqual(model, custom)
+			}
+		}
+		if liteCount != 1 || !foundCustom {
+			t.Fatalf("Lite count = %d, custom preserved = %v, want 1 and true", liteCount, foundCustom)
+		}
+	}
+	if input[0] != stale || input[1] != custom || input[2] != duplicate ||
+		stale.DisplayName != "Stale Lite" || !reflect.DeepEqual(stale.SupportedInputModalities, []string{"text"}) ||
+		duplicate.ID != " GROK-IMAGINE-VIDEO-1.5-LITE " || duplicate.DisplayName != "Duplicate Lite" {
+		t.Fatal("builtin merge mutated the input catalog")
 	}
 }
 
@@ -109,6 +315,100 @@ func TestAntigravityWebSearchModelForRequiresRequestedModelCapability(t *testing
 	}
 	if got := AntigravityWebSearchModelFor("unknown-model"); got != "" {
 		t.Fatalf("unknown model should not get Antigravity web search model, got %q", got)
+	}
+}
+
+func TestAntigravityStaticThinkingVariantSupportsWebSearch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		group   string
+		modelID string
+		levels  []string
+		want    bool
+	}{
+		{name: "neon low inherits from neon xhigh", group: "gemini-4-neon", modelID: "gemini-4-neon-low", levels: []string{"low", "medium", "high", "xhigh"}, want: true},
+		{name: "neon high inherits without xhigh listed", group: "gemini-4-neon", modelID: "gemini-4-neon-high", levels: []string{"low", "high"}, want: true},
+		{name: "hydrogen low inherits from hydrogen xhigh", group: "gemini-4-hydrogen", modelID: "gemini-4-hydrogen-low", want: true},
+		{name: "carbon medium inherits from carbon high", group: "gemini-4-carbon", modelID: "gemini-4-carbon-medium", want: true},
+		{name: "argon low inherits from argon high", group: "gemini-4-argon", modelID: "gemini-4-argon-low", want: true},
+		{name: "flash 3.8 low inherits from flash 3.8 high", group: "gemini-3.8-flash", modelID: "gemini-3.8-flash-low", want: true},
+		{name: "claude opus 5.5 low does not inherit", group: "claude-opus-5-5", modelID: "claude-opus-5-5-low", want: false},
+		{name: "claude sonnet 5.5 low does not inherit", group: "claude-sonnet-5-5", modelID: "claude-sonnet-5-5-low", want: false},
+		{name: "synthetic group does not inherit", group: "gemini-review", modelID: "gemini-review-low", want: false},
+		{name: "non-thinking image and lite suffixes do not match unrelated group", group: "gemini-3.1-flash", modelID: "gemini-3.1-flash-low", levels: []string{"low", "high"}, want: false},
+		{name: "empty group returns false", group: "", modelID: "gemini-4-neon-high", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AntigravityStaticThinkingVariantSupportsWebSearch(tc.group, tc.modelID, tc.levels...); got != tc.want {
+				t.Fatalf("AntigravityStaticThinkingVariantSupportsWebSearch(%q, %q, %v) = %v, want %v", tc.group, tc.modelID, tc.levels, got, tc.want)
+			}
+		})
+	}
+
+	disabled := false
+	enabled := true
+	customCatalog := []*ModelInfo{
+		{ID: "gemini-custom-xhigh", SupportsWebSearch: true, NativeCapabilities: &NativeCapabilities{WebSearch: &enabled}},
+		{ID: "gemini-custom-low", NativeCapabilities: &NativeCapabilities{WebSearch: &disabled}},
+	}
+	if antigravityStaticThinkingVariantSupportsWebSearch(customCatalog, "gemini-custom", "gemini-custom-low") {
+		t.Fatal("explicit static web_search=false on target variant should veto group inheritance")
+	}
+	if !antigravityStaticThinkingVariantSupportsWebSearch(customCatalog, "gemini-custom", "gemini-custom-high") {
+		t.Fatal("sibling variant without explicit veto should inherit group web search")
+	}
+	reversedCatalog := []*ModelInfo{customCatalog[1], customCatalog[0]}
+	if antigravityStaticThinkingVariantSupportsWebSearch(reversedCatalog, "gemini-custom", "gemini-custom-low") {
+		t.Fatal("explicit static web_search=false veto must be order-independent")
+	}
+	customLevelCatalog := []*ModelInfo{
+		{ID: "gemini-custom-ultra-turbo", SupportsWebSearch: true},
+	}
+	if antigravityStaticThinkingVariantSupportsWebSearch(customLevelCatalog, "gemini-custom", "gemini-custom-low") {
+		t.Fatal("non-canonical suffix without matching memberLevels should not match group")
+	}
+	if !antigravityStaticThinkingVariantSupportsWebSearch(customLevelCatalog, "gemini-custom", "gemini-custom-low", "ultra-turbo", "low") {
+		t.Fatal("declared custom memberLevel should allow group inheritance")
+	}
+
+	for _, tc := range []struct {
+		modelID string
+		want    bool
+	}{
+		{"gemini-4-neon-high", true},
+		{"gemini-4-neon-low", true},
+		{"gemini-4-neon-high(high)", true},
+		{"gemini-4-hydrogen-medium", true},
+		{"gemini-4-neon-extra_high", false},
+		{"gemini-4-neon-thinking_level_high", false},
+		{"claude-opus-5-5-low", false},
+		{"gemini-3.1-flash-low", false},
+		{"gemini-3.1-flash-lite", false},
+		{"gemini-review-low", false},
+	} {
+		if got := AntigravityStaticCatalogVariantSupportsWebSearch(tc.modelID); got != tc.want {
+			t.Fatalf("AntigravityStaticCatalogVariantSupportsWebSearch(%q) = %v, want %v", tc.modelID, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		modelID string
+		want    bool
+	}{
+		{"gemini-4-carbon-high", true},
+		{"gemini-4-hydrogen-high", true},
+		{"gemini-3.5-flash-lite", true},
+		{"gemini-4-neon-extra_high", false},
+		{"claude-opus-5-5-high", false},
+		{"claude-opus-5-5-low", false},
+		{"gemini-review-low", false},
+	} {
+		if got := AntigravityStaticModelOrVariantSupportsWebSearch(tc.modelID); got != tc.want {
+			t.Fatalf("AntigravityStaticModelOrVariantSupportsWebSearch(%q) = %v, want %v", tc.modelID, got, tc.want)
+		}
+	}
+	if antigravityStaticModelOrVariantSupportsWebSearch(customCatalog, "gemini-custom-low") {
+		t.Fatal("explicit static web_search=false should stay false in AntigravityStaticModelOrVariantSupportsWebSearch")
 	}
 }
 
@@ -147,12 +447,15 @@ func TestValidateModelsCatalog_Meta(t *testing.T) {
 	}
 }
 
-func TestWithCodexBuiltinsIncludesImage25Models(t *testing.T) {
+func TestWithCodexBuiltinsIncludesImage25And26Models(t *testing.T) {
 	models := WithCodexBuiltins(nil)
 	expectedModels := map[string]string{
 		"gpt-image-2.5-flare":    "GPT Image 2.5 Flare",
 		"gpt-image-2.5-sunburst": "GPT Image 2.5 Sunburst",
 		"gpt-image-2.5":          "GPT Image 2.5",
+		"gpt-image-2.6-flare":    "GPT Image 2.6 Flare",
+		"gpt-image-2.6-sunburst": "GPT Image 2.6 Sunburst",
+		"gpt-image-2.6":          "GPT Image 2.6",
 	}
 
 	found := make(map[string]*ModelInfo)
@@ -203,57 +506,57 @@ func TestGetDevinModelsFallback(t *testing.T) {
 	foundDeepSeekV4Flash := false
 	foundDeepSeekV41Flash := false
 	for _, m := range devinModels {
-		if m != nil && m.ID == "devin/swe-2" {
+		if m != nil && m.ID == "swe-2" {
 			foundSWE2 = true
 			if m.Type != "devin" {
-				t.Errorf("devin/swe-2 Type = %q, want devin", m.Type)
+				t.Errorf("swe-2 Type = %q, want devin", m.Type)
 			}
 		}
-		if m != nil && m.ID == "devin/claude-fable-5-1" {
+		if m != nil && m.ID == "claude-fable-5-1" {
 			foundFable = true
 		}
-		if m != nil && m.ID == "devin/gemini-3-8-flash" {
+		if m != nil && m.ID == "gemini-3-8-flash" {
 			foundGemini38 = true
 			if m.OwnedBy != "google" {
-				t.Errorf("devin/gemini-3-8-flash OwnedBy = %q, want google", m.OwnedBy)
+				t.Errorf("gemini-3-8-flash OwnedBy = %q, want google", m.OwnedBy)
 			}
 		}
-		if m != nil && m.ID == "devin/grok-4-6" {
+		if m != nil && m.ID == "grok-4-6" {
 			foundGrok46 = true
 			if m.OwnedBy != "xai" {
-				t.Errorf("devin/grok-4-6 OwnedBy = %q, want xai", m.OwnedBy)
+				t.Errorf("grok-4-6 OwnedBy = %q, want xai", m.OwnedBy)
 			}
 		}
-		if m != nil && m.ID == "devin/deepseek-v4-flash" {
+		if m != nil && m.ID == "deepseek-v4-flash" {
 			foundDeepSeekV4Flash = true
 			if m.OwnedBy != "deepseek" {
-				t.Errorf("devin/deepseek-v4-flash OwnedBy = %q, want deepseek", m.OwnedBy)
+				t.Errorf("deepseek-v4-flash OwnedBy = %q, want deepseek", m.OwnedBy)
 			}
 		}
-		if m != nil && m.ID == "devin/deepseek-v4-1-flash" {
+		if m != nil && m.ID == "deepseek-v4-1-flash-1017" {
 			foundDeepSeekV41Flash = true
 			if m.OwnedBy != "deepseek" {
-				t.Errorf("devin/deepseek-v4-1-flash OwnedBy = %q, want deepseek", m.OwnedBy)
+				t.Errorf("deepseek-v4-1-flash-1017 OwnedBy = %q, want deepseek", m.OwnedBy)
 			}
 		}
 	}
 	if !foundSWE2 {
-		t.Error("expected devin/swe-2 in GetDevinModels()")
+		t.Error("expected swe-2 in GetDevinModels()")
 	}
 	if !foundFable {
-		t.Error("expected devin/claude-fable-5-1 in GetDevinModels()")
+		t.Error("expected claude-fable-5-1 in GetDevinModels()")
 	}
 	if !foundGemini38 {
-		t.Error("expected devin/gemini-3-8-flash in GetDevinModels()")
+		t.Error("expected gemini-3-8-flash in GetDevinModels()")
 	}
 	if !foundGrok46 {
-		t.Error("expected devin/grok-4-6 in GetDevinModels()")
+		t.Error("expected grok-4-6 in GetDevinModels()")
 	}
 	if !foundDeepSeekV4Flash {
-		t.Error("expected devin/deepseek-v4-flash in GetDevinModels()")
+		t.Error("expected deepseek-v4-flash in GetDevinModels()")
 	}
 	if !foundDeepSeekV41Flash {
-		t.Error("expected devin/deepseek-v4-1-flash in GetDevinModels()")
+		t.Error("expected deepseek-v4-1-flash-1017 in GetDevinModels()")
 	}
 
 	byChannel := GetStaticModelDefinitionsByChannel("devin")
@@ -267,5 +570,43 @@ func TestGetDevinModelsFallback(t *testing.T) {
 	}
 	if info.DisplayName != "SWE-2" {
 		t.Errorf("info.DisplayName = %q, want SWE-2", info.DisplayName)
+	}
+}
+
+func TestGetGoogleUltraModelsThinkingLevels(t *testing.T) {
+	wantByID := map[string][]string{
+		"gemini-4-hydrogen": {"low", "medium", "high", "xhigh"},
+		"gemini-4-neon":     {"low", "medium", "high", "xhigh"},
+		"gemini-4-carbon":   {"low", "medium", "high"},
+	}
+	for _, suite := range []struct {
+		name   string
+		models []*ModelInfo
+	}{
+		{name: "catalog", models: GetGoogleUltraModels()},
+		{name: "fallback", models: defaultGoogleUltraModels()},
+	} {
+		t.Run(suite.name, func(t *testing.T) {
+			byID := make(map[string]*ModelInfo, len(suite.models))
+			for _, m := range suite.models {
+				if m != nil {
+					byID[m.ID] = m
+				}
+			}
+			for id, wantLevels := range wantByID {
+				model := byID[id]
+				if model == nil || model.Thinking == nil {
+					t.Fatalf("missing google-ultra model or thinking metadata for %s", id)
+				}
+				if len(model.Thinking.Levels) != len(wantLevels) {
+					t.Fatalf("%s levels = %v, want %v", id, model.Thinking.Levels, wantLevels)
+				}
+				for i, wantLevel := range wantLevels {
+					if model.Thinking.Levels[i] != wantLevel {
+						t.Fatalf("%s levels[%d] = %q, want %q (all=%v)", id, i, model.Thinking.Levels[i], wantLevel, model.Thinking.Levels)
+					}
+				}
+			}
+		})
 	}
 }
