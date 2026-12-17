@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 const (
@@ -184,16 +184,16 @@ func (pr *pendingRequest) cancelWithError(cause error) {
 		msg := Message{Type: MessageTypeError, Payload: map[string]any{"error": cause.Error()}}
 		select {
 		case pr.ch <- msg:
+			close(pr.ch)
 		default:
-			select {
-			case <-pr.ch:
-			default:
-			}
-			select {
-			case pr.ch <- msg:
-			default:
-			}
+			// Preserve all already-buffered data messages instead of evicting the
+			// oldest frame; deliver the terminal error once the consumer frees a slot.
+			go func(ch chan Message, errMsg Message) {
+				defer close(ch)
+				ch <- errMsg
+			}(pr.ch, msg)
 		}
+		return
 	}
 	close(pr.ch)
 }

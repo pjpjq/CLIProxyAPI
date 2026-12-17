@@ -6,10 +6,10 @@ import (
 	"strings"
 	"time"
 
-	xaiauth "github.com/router-for-me/CLIProxyAPI/v7/internal/auth/xai"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/browser"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
+	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/browser"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -84,6 +84,10 @@ func (a XAIAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *L
 		return nil, fmt.Errorf("xai: %w", errWait)
 	}
 
+	return buildXAILoginRecord(authSvc, bundle)
+}
+
+func buildXAILoginRecord(authSvc *xaiauth.XAIAuth, bundle *xaiauth.AuthBundle) (*coreauth.Auth, error) {
 	tokenStorage := authSvc.CreateTokenStorage(bundle)
 	if tokenStorage == nil || strings.TrimSpace(tokenStorage.AccessToken) == "" {
 		return nil, fmt.Errorf("xai token storage missing access token")
@@ -115,11 +119,9 @@ func (a XAIAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *L
 		metadata["sub"] = tokenStorage.Subject
 	}
 
-	fmt.Println("xAI authentication successful")
-
 	return &coreauth.Auth{
 		ID:       fileName,
-		Provider: a.Provider(),
+		Provider: "xai",
 		FileName: fileName,
 		Label:    label,
 		Storage:  tokenStorage,

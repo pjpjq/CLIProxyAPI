@@ -2,16 +2,17 @@ package pluginhost
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
 )
 
@@ -41,6 +42,7 @@ type testSymbolLookup struct {
 	reconfigureOverride func([]byte) pluginapi.Plugin
 	schemaVersion       uint32
 	lastLifecycle       rpcLifecycleRequest
+	onCall              func(method string, request []byte)
 }
 
 func newTestSymbolLookup(plugin *testPlugin) *testSymbolLookup {
@@ -51,11 +53,21 @@ func (l *testSymbolLookup) Call(ctx context.Context, method string, request []by
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if l.onCall != nil {
+		l.onCall(method, request)
+	}
 	switch method {
 	case pluginabi.MethodPluginRegister:
 		return l.callLifecycle(request, false)
+	case pluginabi.MethodPluginQuiesce:
+		return marshalRPCError("unknown_method", "unknown method "+method), nil
 	case pluginabi.MethodPluginReconfigure:
 		return l.callLifecycle(request, true)
+	case pluginabi.MethodExecutorIdentifier:
+		if l.active.Capabilities.Executor == nil {
+			return nil, fmt.Errorf("missing executor")
+		}
+		return marshalRPCResult(rpcIdentifierResponse{Identifier: l.active.Capabilities.Executor.Identifier()})
 	case pluginabi.MethodThinkingIdentifier:
 		if l.active.Capabilities.ThinkingApplier == nil {
 			return nil, fmt.Errorf("missing thinking applier")
@@ -97,6 +109,26 @@ func (l *testSymbolLookup) Call(ctx context.Context, method string, request []by
 			return nil, errIntercept
 		}
 		return marshalRPCResult(resp)
+	case pluginabi.MethodRequestPatchBodyBefore:
+		patcher := requestRecordBodyPatcher(capabilityRecord{plugin: l.active}, true)
+		if patcher == nil {
+			return nil, fmt.Errorf("missing request body patcher before")
+		}
+		resp, errPatch := patcher.PatchRequestBody(ctx, request)
+		if errPatch != nil {
+			return nil, errPatch
+		}
+		return marshalRPCResult(resp)
+	case pluginabi.MethodRequestPatchBodyAfter:
+		patcher := requestRecordBodyPatcher(capabilityRecord{plugin: l.active}, false)
+		if patcher == nil {
+			return nil, fmt.Errorf("missing request body patcher after")
+		}
+		resp, errPatch := patcher.PatchRequestBody(ctx, request)
+		if errPatch != nil {
+			return nil, errPatch
+		}
+		return marshalRPCResult(resp)
 	case pluginabi.MethodRequestComplete:
 		if l.active.Capabilities.RequestLifecyclePlugin == nil {
 			return nil, fmt.Errorf("missing request lifecycle plugin")
@@ -136,23 +168,165 @@ func (l *testSymbolLookup) Call(ctx context.Context, method string, request []by
 		}
 		return marshalRPCResult(resp)
 	case pluginabi.MethodAuthIdentifier:
+		if l.active.Capabilities.AuthProvider == nil && len(l.active.Capabilities.AuthProviders) == 0 {
+			return nil, fmt.Errorf("missing auth provider")
+		}
+		var primary string
+		var identifiers []string
+		var entries []rpcAuthProviderEntry
+		if l.active.Capabilities.AuthProvider != nil {
+			primary = l.active.Capabilities.AuthProvider.Identifier()
+			if multi, okMulti := l.active.Capabilities.AuthProvider.(interface{ Identifiers() []string }); okMulti {
+				identifiers = append(identifiers, multi.Identifiers()...)
+			}
+			if withEntries, okEntries := l.active.Capabilities.AuthProvider.(interface {
+				AuthEntries() []pluginapi.AuthProviderEntry
+			}); okEntries {
+				for _, entry := range withEntries.AuthEntries() {
+					entries = append(entries, rpcAuthProviderEntry{
+						Identifier: entry.Identifier,
+						Name:       entry.Name,
+						Logo:       entry.Logo,
+					})
+				}
+			}
+		}
+		for _, prov := range l.active.Capabilities.AuthProviders {
+			if prov == nil {
+				continue
+			}
+			if primary == "" {
+				primary = prov.Identifier()
+			}
+			if id := prov.Identifier(); id != "" {
+				identifiers = append(identifiers, id)
+			}
+			if multi, okMulti := prov.(interface{ Identifiers() []string }); okMulti {
+				identifiers = append(identifiers, multi.Identifiers()...)
+			}
+			if withEntries, okEntries := prov.(interface {
+				AuthEntries() []pluginapi.AuthProviderEntry
+			}); okEntries {
+				for _, entry := range withEntries.AuthEntries() {
+					entries = append(entries, rpcAuthProviderEntry{
+						Identifier: entry.Identifier,
+						Name:       entry.Name,
+						Logo:       entry.Logo,
+					})
+				}
+			}
+		}
+		return marshalRPCResult(rpcIdentifierResponse{Identifier: primary, Identifiers: identifiers, Entries: entries})
+	case pluginabi.MethodAuthLoginStart:
 		if l.active.Capabilities.AuthProvider == nil {
 			return nil, fmt.Errorf("missing auth provider")
 		}
-		return marshalRPCResult(rpcIdentifierResponse{Identifier: l.active.Capabilities.AuthProvider.Identifier()})
+		var req pluginapi.AuthLoginStartRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		resp, errStart := l.active.Capabilities.AuthProvider.StartLogin(ctx, req)
+		if errStart != nil {
+			return nil, errStart
+		}
+		return marshalRPCResult(resp)
+	case pluginabi.MethodFrontendAuthIdentifier:
+		if l.active.Capabilities.FrontendAuthProvider == nil {
+			return nil, fmt.Errorf("missing frontend auth provider")
+		}
+		return marshalRPCResult(rpcIdentifierResponse{Identifier: l.active.Capabilities.FrontendAuthProvider.Identifier()})
+	case pluginabi.MethodFrontendAuthAuthenticate:
+		if l.active.Capabilities.FrontendAuthProvider == nil {
+			return nil, fmt.Errorf("missing frontend auth provider")
+		}
+		var req pluginapi.FrontendAuthRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		resp, errAuth := l.active.Capabilities.FrontendAuthProvider.Authenticate(ctx, req)
+		if errAuth != nil {
+			return nil, errAuth
+		}
+		return marshalRPCResult(resp)
 	case pluginabi.MethodSchedulerPick:
-		if l.active.Capabilities.Scheduler == nil {
+		scheduler := l.active.Capabilities.Scheduler
+		if scheduler == nil {
+			scheduler = l.active.Capabilities.SessionBindingAdvisor
+		}
+		if scheduler == nil {
 			return nil, fmt.Errorf("missing scheduler")
 		}
 		var req pluginapi.SchedulerPickRequest
 		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 			return nil, errUnmarshal
 		}
-		resp, errPick := l.active.Capabilities.Scheduler.Pick(ctx, req)
+		resp, errPick := scheduler.Pick(ctx, req)
 		if errPick != nil {
 			return nil, errPick
 		}
 		return marshalRPCResult(resp)
+	case pluginabi.MethodSchedulerContinuity:
+		if l.active.Capabilities.SchedulerContinuity == nil {
+			return nil, fmt.Errorf("missing scheduler continuity")
+		}
+		var req pluginapi.SchedulerContinuityRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		resp, errEval := l.active.Capabilities.SchedulerContinuity.Continuity(ctx, req)
+		if errEval != nil {
+			return nil, errEval
+		}
+		return marshalRPCResult(resp)
+	case pluginabi.MethodSessionBindingOutcome:
+		if l.active.Capabilities.SessionBindingOutcomeObserver == nil {
+			return nil, fmt.Errorf("missing session binding outcome observer")
+		}
+		var event pluginapi.SessionBindingOutcomeEvent
+		if errUnmarshal := json.Unmarshal(request, &event); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		if errObserve := l.active.Capabilities.SessionBindingOutcomeObserver.ObserveSessionBindingOutcome(ctx, event); errObserve != nil {
+			return nil, errObserve
+		}
+		return marshalRPCResult(rpcEmptyResponse{})
+	case pluginabi.MethodSessionBindingRestoreLookup:
+		if l.active.Capabilities.SessionBindingRestorer == nil {
+			return nil, fmt.Errorf("missing session binding restorer")
+		}
+		var req pluginapi.SessionBindingRestoreLookupRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		resp, errLookup := l.active.Capabilities.SessionBindingRestorer.LookupSessionBindingRestore(ctx, req)
+		if errLookup != nil {
+			return nil, errLookup
+		}
+		return marshalRPCResult(resp)
+	case pluginabi.MethodSessionBindingRestoreEvent:
+		if l.active.Capabilities.SessionBindingRestorer == nil {
+			return nil, fmt.Errorf("missing session binding restorer")
+		}
+		var event pluginapi.SessionBindingRestoreEvent
+		if errUnmarshal := json.Unmarshal(request, &event); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		if errObserve := l.active.Capabilities.SessionBindingRestorer.ObserveSessionBindingRestore(ctx, event); errObserve != nil {
+			return nil, errObserve
+		}
+		return marshalRPCResult(rpcEmptyResponse{})
+	case pluginabi.MethodSessionBindingRestoreRelease:
+		if l.active.Capabilities.SessionBindingRestorer == nil {
+			return nil, fmt.Errorf("missing session binding restorer")
+		}
+		var event pluginapi.SessionBindingRestoreReleaseEvent
+		if errUnmarshal := json.Unmarshal(request, &event); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		if errRelease := l.active.Capabilities.SessionBindingRestorer.ReleaseSessionBindingRestore(ctx, event); errRelease != nil {
+			return nil, errRelease
+		}
+		return marshalRPCResult(rpcEmptyResponse{})
 	case pluginabi.MethodModelRoute:
 		if l.active.Capabilities.ModelRouter == nil {
 			return nil, fmt.Errorf("missing model router")
@@ -220,6 +394,96 @@ func (l *testSymbolLookup) Call(ctx context.Context, method string, request []by
 			return nil, errReset
 		}
 		return marshalRPCResult(resp)
+	case pluginabi.MethodCompactionCompact:
+		if l.active.Capabilities.CompactionProvider == nil {
+			return nil, fmt.Errorf("missing compaction provider")
+		}
+		var req rpcCompactionRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		resp, errCompact := l.active.Capabilities.CompactionProvider.Compact(ctx, req.CompactionRequest)
+		if errCompact != nil {
+			return nil, errCompact
+		}
+		return marshalRPCResult(resp)
+	case pluginabi.MethodCompactionSeal:
+		if l.active.Capabilities.CompactionProvider == nil {
+			return nil, fmt.Errorf("missing compaction provider")
+		}
+		var req rpcCompactionSealRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		resp, errSeal := l.active.Capabilities.CompactionProvider.SealCompaction(ctx, req.CompactionSealRequest)
+		if errSeal != nil {
+			return nil, errSeal
+		}
+		return marshalRPCResult(resp)
+	case pluginabi.MethodCompactionExpand:
+		if l.active.Capabilities.CompactionProvider == nil {
+			return nil, fmt.Errorf("missing compaction provider")
+		}
+		var req rpcCompactionExpandRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		resp, errExpand := l.active.Capabilities.CompactionProvider.ExpandCompaction(ctx, req.CompactionExpandRequest)
+		if errExpand != nil {
+			return nil, errExpand
+		}
+		return marshalRPCResult(resp)
+	case pluginabi.MethodManagementRegister:
+		if l.active.Capabilities.ManagementAPI == nil {
+			return nil, fmt.Errorf("missing management api")
+		}
+		var req pluginapi.ManagementRegistrationRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		resp, errRegister := l.active.Capabilities.ManagementAPI.RegisterManagement(ctx, req)
+		if errRegister != nil {
+			return nil, errRegister
+		}
+		wire := rpcManagementRegistrationResponse{
+			Routes:    make([]pluginapi.ManagementRoute, len(resp.Routes)),
+			Resources: make([]pluginapi.ResourceRoute, len(resp.Resources)),
+		}
+		for i, route := range resp.Routes {
+			route.Handler = nil
+			wire.Routes[i] = route
+		}
+		for i, resource := range resp.Resources {
+			resource.Handler = nil
+			wire.Resources[i] = resource
+		}
+		return marshalRPCResult(wire)
+	case pluginabi.MethodManagementHandle:
+		if l.active.Capabilities.ManagementAPI == nil {
+			return nil, fmt.Errorf("missing management api")
+		}
+		var req rpcManagementRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		regResp, errRegister := l.active.Capabilities.ManagementAPI.RegisterManagement(ctx, pluginapi.ManagementRegistrationRequest{
+			BasePath:         managementBasePath,
+			ResourceBasePath: resourcePluginBasePath,
+		})
+		if errRegister != nil {
+			return nil, errRegister
+		}
+		for _, route := range regResp.Routes {
+			method, path, okRoute := normalizeManagementRoute(route)
+			if okRoute && strings.EqualFold(method, req.Method) && path == req.Path && route.Handler != nil {
+				resp, errHandle := route.Handler.HandleManagement(ctx, req.ManagementRequest)
+				if errHandle != nil {
+					return nil, errHandle
+				}
+				return marshalRPCResult(resp)
+			}
+		}
+		return nil, fmt.Errorf("missing test management route %s %s", req.Method, req.Path)
 	default:
 		return nil, fmt.Errorf("missing test method %s", method)
 	}
