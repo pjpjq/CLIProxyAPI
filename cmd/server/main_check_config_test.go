@@ -427,7 +427,7 @@ func TestCheckConfigWithPrecedingBoolFlagSkipsBannerAndPlugins(t *testing.T) {
 func TestCheckConfigNormalizationWarningsDoNotPolluteStdout(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.yaml")
-	rawConfig := "config-version: 8\nserver:\n  port: 8317\nobservability:\n  usage:\n    redis-usage-queue-retention-seconds: 4000\n"
+	rawConfig := "config-version: 8\nserver:\n  port: 8317\nobservability:\n  usage:\n    redis-usage-queue-retention-seconds: 700000\n"
 	if errWrite := os.WriteFile(configPath, []byte(rawConfig), 0o600); errWrite != nil {
 		t.Fatal(errWrite)
 	}
