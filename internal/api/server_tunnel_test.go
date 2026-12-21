@@ -151,7 +151,14 @@ func TestServerWebsocketTunnel_EndToEndAndTenantIsolation(t *testing.T) {
 
 	cliA := dialServerTunnel(t, httpSrv.URL, "tenant-a", wstunnel.RoleClient, "cli-a1", "Client A1")
 	initList := readServerTunnelJSON(t, cliA)
-	if initList.Get("type").String() != wstunnel.ControlTypeServerList ||
+	if initList.Get("type").String() == wstunnel.ControlTypeServerList && initList.Get("servers.#").Int() == 0 {
+		onlineA1 := readServerTunnelJSON(t, cliA)
+		if onlineA1.Get("type").String() != wstunnel.ControlTypeServerOnline ||
+			onlineA1.Get("server.uuid").String() != "srv-a1" ||
+			onlineA1.Get("server.type").String() != "cpa-desktop" {
+			t.Fatalf("unexpected server_online for srv-a1 after empty server_list: %s", onlineA1.Raw)
+		}
+	} else if initList.Get("type").String() != wstunnel.ControlTypeServerList ||
 		initList.Get("servers.#").Int() != 1 ||
 		initList.Get("servers.0.uuid").String() != "srv-a1" ||
 		initList.Get("servers.0.type").String() != "cpa-desktop" {
@@ -366,9 +373,13 @@ func TestServerWebsocketTunnel_HotReloadRevokesRemovedKeyOnly(t *testing.T) {
 	httpSrv := httptest.NewServer(apiSrv.Handler())
 	t.Cleanup(httpSrv.Close)
 
-	srvKeep := dialServerTunnel(t, httpSrv.URL, "key-keep", wstunnel.RoleServer, "s-keep", "Keep Server")
 	cliKeep := dialServerTunnel(t, httpSrv.URL, "key-keep", wstunnel.RoleClient, "c-keep", "Keep Client")
 	_ = readServerTunnelJSON(t, cliKeep)
+	srvKeep := dialServerTunnel(t, httpSrv.URL, "key-keep", wstunnel.RoleServer, "s-keep", "Keep Server")
+	online := readServerTunnelJSON(t, cliKeep)
+	if online.Get("type").String() != wstunnel.ControlTypeServerOnline || online.Get("server.uuid").String() != "s-keep" {
+		t.Fatalf("unexpected server_online event: %s", online.Raw)
+	}
 
 	cliRevoke := dialServerTunnel(t, httpSrv.URL, "key-revoke", wstunnel.RoleClient, "c-revoke", "Revoke Client")
 	_ = readServerTunnelJSON(t, cliRevoke)
