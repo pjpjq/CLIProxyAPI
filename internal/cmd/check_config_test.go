@@ -396,7 +396,7 @@ func TestCheckConfigRedactsSecretsInParseAndValidationErrors(t *testing.T) {
 func TestRunCheckConfigIsolatesLogrusFromStdout(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "warn.yaml")
-	raw := "config-version: 8\nserver:\n  port: 8317\nobservability:\n  usage:\n    redis-usage-queue-retention-seconds: 4000\n"
+	raw := "config-version: 8\nserver:\n  port: 8317\nobservability:\n  usage:\n    redis-usage-queue-retention-seconds: 700000\n"
 	if errWrite := os.WriteFile(cfgPath, []byte(raw), 0o600); errWrite != nil {
 		t.Fatal(errWrite)
 	}
