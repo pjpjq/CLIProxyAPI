@@ -140,6 +140,7 @@ func resolveCodexAuthDiskPath(cfg *config.Config, auth *cliproxyauth.Auth) (stri
 		}
 	}
 	for _, candidate := range candidates {
+		candidate = dailiAuthoritativeCodexAuthPath(cfg, candidate)
 		info, errStat := os.Stat(candidate)
 		if errStat != nil {
 			if os.IsNotExist(errStat) {
@@ -177,6 +178,9 @@ func (e *CodexExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*
 		return nil, errPath
 	}
 	if diskPath != "" {
+		if cfg != nil && cfg.RuntimeAuthDir != "" {
+			return e.refreshPooled(ctx, cfg, auth, diskPath, homeEnabled)
+		}
 		var outAuth *cliproxyauth.Auth
 		errLock := codexauth.WithFileLock(diskPath, func() error {
 			var errInner error
@@ -421,7 +425,7 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 		clonedStorage.RefreshPatch = patch
 		auth.Storage = &clonedStorage
 	}
-	if diskPath != "" {
+	if diskPath != "" && !codexRefreshSkipsDiskPersist(ctx) {
 		latestBytes, errReadLatest := os.ReadFile(diskPath)
 		if errReadLatest != nil {
 			return auth, fmt.Errorf("codex executor: re-read credential file %s before write: %w", diskPath, errReadLatest)
