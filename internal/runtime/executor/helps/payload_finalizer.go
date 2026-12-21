@@ -118,6 +118,7 @@ func newPayloadFinalizer(cfg *config.Config, executor, model, protocol, root str
 			if v, ok := payloadDocProbes.LoadAndDelete(key); ok {
 				if probe, okProbe := v.(*payloadDocProbe); okProbe && probe != nil && probe.doc != nil {
 					probe.root = root
+					guardMutated := applyConfiguredCodexInputTurnGuardDoc(cfg, auth, model, probe.doc)
 					var hooks payloadRuleHooks
 					if probe.trackRules {
 						hooks.onOverride = func(overriddenPath string) {
@@ -131,10 +132,12 @@ func newPayloadFinalizer(cfg *config.Config, executor, model, protocol, root str
 					if formatCallback != nil {
 						formatCallback(strings.Clone(strings.TrimSpace(probe.doc.Get(buildPayloadPath(root, "response_format")).String())))
 					}
+					probe.mutated = probe.mutated || guardMutated
 				}
 				return nil
 			}
 		}
+		body = applyConfiguredCodexInputTurnGuardBytes(cfg, auth, model, body)
 		doc := ojson.NewDoc(body)
 		_, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cfg, executor, model, protocol, opts.SourceFormat.String(), root, doc, source, toolsState, requestedModel, requestPath, headers, auth, sourceModels, payloadRuleHooks{})
 		out := body

@@ -178,6 +178,7 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 		return nil, nil
 	}
 	NormalizeCredentialMetadata(auth.Metadata)
+	applyXAIFailClosedProxy(auth)
 	if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 		return nil, fmt.Errorf("register auth: %w", errWeight)
 	}
@@ -576,6 +577,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			NormalizeCredentialMetadata(auth.Metadata)
 		}
 	}
+	applyXAIFailClosedProxy(auth)
 	auth.localModelManager = nil
 	if m.usesPublishedModelRoutes(auth) {
 		auth.localModelManager = m
@@ -1351,6 +1353,7 @@ func (m *Manager) Load(ctx context.Context) error {
 			continue
 		}
 		NormalizeCredentialMetadata(auth.Metadata)
+		applyXAIFailClosedProxy(auth)
 		if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 			continue
 		}
