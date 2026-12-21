@@ -366,6 +366,7 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []Conf
 		}
 		internalProviderKey := util.OpenAICompatibleProviderKey(providerName)
 		base := strings.TrimSpace(compat.BaseURL)
+		wireAPI := strings.ToLower(strings.TrimSpace(compat.WireAPI))
 		disableCooling := compat.DisableCooling
 
 		// Handle new APIKeyEntries format (preferred)
@@ -403,6 +404,9 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []Conf
 			}
 			credentials.ApplyAccountID(accountID, attrs)
 			credentials.ApplyWeight(entry.Weight, attrs)
+			if wireAPI != "" {
+				attrs["wire_api"] = wireAPI
+			}
 			if key != "" {
 				attrs["api_key"] = key
 			}
@@ -455,6 +459,9 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []Conf
 				attrs["priority"] = strconv.Itoa(compat.Priority)
 			}
 			credentials.ApplyAccountID(compat.AccountID, attrs)
+			if wireAPI != "" {
+				attrs["wire_api"] = wireAPI
+			}
 			if hash := diff.ComputeOpenAICompatModelsHash(compat.Models); hash != "" {
 				attrs["models_hash"] = hash
 			}

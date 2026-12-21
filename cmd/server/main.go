@@ -136,6 +136,8 @@ func run() (exitStatus int) {
 	var siwcBind string
 	var configPath string
 	var checkConfig bool
+	var activeAuthDir string
+	var authVaultDir string
 	var password string
 	var homeJWT string
 	var homeDisableClusterDiscovery bool
@@ -169,6 +171,8 @@ func run() (exitStatus int) {
 		discoverExclude:             &discoverExclude,
 		configPath:                  &configPath,
 		checkConfig:                 &checkConfig,
+		activeAuthDir:               &activeAuthDir,
+		authVaultDir:                &authVaultDir,
 		vertexImport:                &vertexImport,
 		vertexImportPrefix:          &vertexImportPrefix,
 		siwcBind:                    &siwcBind,
@@ -647,6 +651,23 @@ func run() (exitStatus int) {
 	} else {
 		cfg.AuthDir = resolvedAuthDir
 	}
+	if activeAuthDir != "" || authVaultDir != "" {
+		if !filepath.IsAbs(activeAuthDir) || !filepath.IsAbs(authVaultDir) ||
+			filepath.Clean(activeAuthDir) == filepath.Clean(authVaultDir) ||
+			usePostgresStore || useObjectStore || useGitStore {
+			logStartupErrorf("file credential pool requires distinct absolute runtime and vault directories and the file store")
+			return 1
+		}
+		var errActive, errVault error
+		activeAuthDir, errActive = filepath.EvalSymlinks(activeAuthDir)
+		authVaultDir, errVault = filepath.EvalSymlinks(authVaultDir)
+		if errActive != nil || errVault != nil || activeAuthDir == authVaultDir {
+			logStartupErrorf("file credential pool directories are unavailable or refer to the same location")
+			return 1
+		}
+		cfg.RuntimeAuthDir = activeAuthDir
+		cfg.AuthDir = cfg.RuntimeAuthDir
+	}
 	githubauth.SetToken(cfg.GitHubToken)
 	managementasset.SetCurrentConfig(cfg)
 
@@ -676,7 +697,11 @@ func run() (exitStatus int) {
 	} else if useGitStore {
 		sdkAuth.RegisterTokenStore(gitStoreInst)
 	} else {
-		sdkAuth.RegisterTokenStore(sdkAuth.NewFileTokenStore())
+		if authVaultDir != "" {
+			sdkAuth.RegisterTokenStore(sdkAuth.NewPooledFileTokenStore(cfg.AuthDir, filepath.Clean(authVaultDir)))
+		} else {
+			sdkAuth.RegisterTokenStore(sdkAuth.NewFileTokenStore())
+		}
 	}
 
 	// Register built-in access providers before constructing services.
@@ -965,6 +990,8 @@ type serverFlagPointers struct {
 	discoverExclude             *[]string
 	configPath                  *string
 	checkConfig                 *bool
+	activeAuthDir               *string
+	authVaultDir                *string
 	vertexImport                *string
 	vertexImportPrefix          *string
 	siwcBind                    *string
@@ -1001,6 +1028,8 @@ func newDiscardServerFlagPointers() *serverFlagPointers {
 		discoverExclude:             new([]string),
 		configPath:                  new(string),
 		checkConfig:                 new(bool),
+		activeAuthDir:               new(string),
+		authVaultDir:                new(string),
 		vertexImport:                new(string),
 		vertexImportPrefix:          new(string),
 		siwcBind:                    new(string),
@@ -1037,6 +1066,8 @@ func registerServerFlags(fs *flag.FlagSet, opts *serverFlagPointers) {
 	fs.Func("discover-exclude", "Comma-separated interface names to skip during LAN discovery", appendCSV(opts.discoverExclude))
 	fs.StringVar(opts.configPath, "config", DefaultConfigPath, "Configure File Path")
 	fs.BoolVar(opts.checkConfig, "check-config", false, "Validate the configuration file in read-only mode, emit a JSON report, and exit")
+	fs.StringVar(opts.activeAuthDir, "runtime-auth-dir", "", "Local projection directory for file-backed credentials")
+	fs.StringVar(opts.authVaultDir, "auth-vault-dir", "", "Authoritative credential directory for -runtime-auth-dir")
 	fs.StringVar(opts.vertexImport, "vertex-import", "", "Import Vertex service account key JSON file")
 	fs.StringVar(opts.vertexImportPrefix, "vertex-import-prefix", "", "Prefix for Vertex model namespacing (use with -vertex-import)")
 	fs.StringVar(opts.siwcBind, "siwc-bind", "", "Bind Sign in with ChatGPT (SIWC) credentials to a Codex credential file")
