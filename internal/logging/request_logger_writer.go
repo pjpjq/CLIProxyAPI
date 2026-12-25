@@ -7,17 +7,21 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/interfaces"
+	"github.com/MoeForge/moego/regexp"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	log "github.com/sirupsen/logrus"
 )
 
-var requestLogID atomic.Uint64
+var (
+	requestLogID                        atomic.Uint64
+	sanitizeFilenameInvalidCharsPattern = regexp.MustCompile(`[<>:"|?*\s]`)
+	sanitizeFilenameMultiHyphenPattern  = regexp.MustCompile(`-+`)
+)
 
 // LogRequest logs a complete non-streaming request/response cycle to a file.
 //
@@ -62,46 +66,50 @@ func (l *FileRequestLogger) LogRequestWithOptionsAndAllSources(url, method strin
 }
 
 func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHeaders map[string][]string, body []byte, statusCode int, responseHeaders map[string][]string, response, websocketTimeline []byte, websocketTimelineSource *FileBodySource, apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, apiResponseErrors []*interfaces.ErrorMessage, force bool, requestID string, requestTimestamp, apiResponseTimestamp time.Time) error {
-	defer cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
+	return l.LogRequestInput(NonStreamingLogInput{
+		URL:                        url,
+		Method:                     method,
+		RequestHeaders:             requestHeaders,
+		RequestBody:                body,
+		StatusCode:                 statusCode,
+		ResponseHeaders:            responseHeaders,
+		Response:                   response,
+		WebsocketTimeline:          websocketTimeline,
+		WebsocketTimelineSource:    websocketTimelineSource,
+		APIRequest:                 apiRequest,
+		APIRequestSource:           apiRequestSource,
+		APIResponse:                apiResponse,
+		APIResponseSource:          apiResponseSource,
+		APIWebsocketTimeline:       apiWebsocketTimeline,
+		APIWebsocketTimelineSource: apiWebsocketTimelineSource,
+		APIResponseErrors:          apiResponseErrors,
+		Force:                      force,
+		RequestID:                  requestID,
+		RequestTimestamp:           requestTimestamp,
+		APIResponseTimestamp:       apiResponseTimestamp,
+	})
+}
 
-	if !l.enabled && !force {
+// LogRequestInput logs a non-streaming request using structured fields and optional streaming writers.
+func (l *FileRequestLogger) LogRequestInput(input NonStreamingLogInput) error {
+	defer cleanupFileBodySources(input.WebsocketTimelineSource, input.APIRequestSource, input.APIResponseSource, input.APIWebsocketTimelineSource)
+
+	if !l.enabled && !input.Force {
 		return nil
 	}
 
 	if l.homeEnabled && l.enabled {
-		responseToWrite, decompressErr := l.decompressResponse(responseHeaders, response)
+		responseToWrite, decompressErr := l.decompressResponse(input.ResponseHeaders, input.Response)
 		if decompressErr != nil {
-			responseToWrite = response
+			responseToWrite = input.Response
 		}
 
 		var buf bytes.Buffer
-		writeErr := l.writeNonStreamingLog(
-			&buf,
-			url,
-			method,
-			requestHeaders,
-			body,
-			"",
-			websocketTimeline,
-			websocketTimelineSource,
-			apiRequest,
-			apiRequestSource,
-			apiResponse,
-			apiResponseSource,
-			apiWebsocketTimeline,
-			apiWebsocketTimelineSource,
-			apiResponseErrors,
-			statusCode,
-			responseHeaders,
-			responseToWrite,
-			decompressErr,
-			requestTimestamp,
-			apiResponseTimestamp,
-		)
+		writeErr := l.writeNonStreamingLogInput(&buf, input, "", responseToWrite, decompressErr)
 		if writeErr != nil {
 			return fmt.Errorf("failed to build request log content: %w", writeErr)
 		}
-		return l.forwardRequestLogToHome(context.Background(), requestHeaders, requestID, buf.String())
+		return l.forwardRequestLogToHome(context.Background(), input.RequestHeaders, input.RequestID, buf.String())
 	}
 
 	// Ensure logs directory exists
@@ -110,58 +118,39 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 	}
 
 	// Generate filename with request ID
-	filename := l.generateFilename(url, requestID)
-	if force && !l.enabled {
-		filename = l.generateErrorFilename(url, requestID)
-	}
-	filePath := filepath.Join(l.logsDir, filename)
-
-	requestBodyPath, errTemp := l.writeRequestBodyTempFile(body)
-	if errTemp != nil {
-		log.WithError(errTemp).Warn("failed to create request body temp file, falling back to direct write")
-	}
-	if requestBodyPath != "" {
-		defer func() {
-			if errRemove := os.Remove(requestBodyPath); errRemove != nil {
-				log.WithError(errRemove).Warn("failed to remove request body temp file")
-			}
-		}()
+	filename := l.generateFilename(input.URL, input.RequestID)
+	if (input.Force && !l.enabled) || (input.StatusCode >= 400 && input.StatusCode != 499) {
+		filename = l.generateErrorFilename(input.URL, input.RequestID)
 	}
 
-	responseToWrite, decompressErr := l.decompressResponse(responseHeaders, response)
+	requestBodyPath := ""
+	if input.RequestBodyWriter == nil && len(input.RequestBody) > 0 {
+		var errTemp error
+		requestBodyPath, errTemp = l.writeRequestBodyTempFile(input.RequestBody)
+		if errTemp != nil {
+			log.WithError(errTemp).Warn("failed to create request body temp file, falling back to direct write")
+		}
+		if requestBodyPath != "" {
+			defer func() {
+				if errRemove := os.Remove(requestBodyPath); errRemove != nil {
+					log.WithError(errRemove).Warn("failed to remove request body temp file")
+				}
+			}()
+		}
+	}
+
+	responseToWrite, decompressErr := l.decompressResponse(input.ResponseHeaders, input.Response)
 	if decompressErr != nil {
 		// If decompression fails, continue with original response and annotate the log output.
-		responseToWrite = response
+		responseToWrite = input.Response
 	}
 
-	logFile, errOpen := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	logFile, _, errOpen := createUniqueLogFile(l.logsDir, filename)
 	if errOpen != nil {
 		return fmt.Errorf("failed to create log file: %w", errOpen)
 	}
 
-	writeErr := l.writeNonStreamingLog(
-		logFile,
-		url,
-		method,
-		requestHeaders,
-		body,
-		requestBodyPath,
-		websocketTimeline,
-		websocketTimelineSource,
-		apiRequest,
-		apiRequestSource,
-		apiResponse,
-		apiResponseSource,
-		apiWebsocketTimeline,
-		apiWebsocketTimelineSource,
-		apiResponseErrors,
-		statusCode,
-		responseHeaders,
-		responseToWrite,
-		decompressErr,
-		requestTimestamp,
-		apiResponseTimestamp,
-	)
+	writeErr := l.writeNonStreamingLogInput(logFile, input, requestBodyPath, responseToWrite, decompressErr)
 	if errClose := logFile.Close(); errClose != nil {
 		log.WithError(errClose).Warn("failed to close request log file")
 		if writeErr == nil {
@@ -172,7 +161,7 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 		return fmt.Errorf("failed to write log file: %w", writeErr)
 	}
 
-	if force && !l.enabled {
+	if input.Force && !l.enabled {
 		if errCleanup := l.cleanupOldErrorLogs(); errCleanup != nil {
 			log.WithError(errCleanup).Warn("failed to clean up old error logs")
 		}
@@ -213,7 +202,6 @@ func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[
 
 	// Generate filename with request ID
 	filename := l.generateFilename(url, requestID)
-	filePath := filepath.Join(l.logsDir, filename)
 
 	requestHeaders := make(map[string][]string, len(headers))
 	for key, values := range headers {
@@ -236,7 +224,8 @@ func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[
 
 	// Create streaming writer
 	writer := &FileStreamingLogWriter{
-		logFilePath:      filePath,
+		logsDir:          l.logsDir,
+		logFilename:      filename,
 		url:              url,
 		method:           method,
 		timestamp:        time.Now(),
@@ -301,13 +290,55 @@ func (l *FileRequestLogger) generateFilename(url string, requestID ...string) st
 	// Use request ID if provided, otherwise use sequential ID
 	var idPart string
 	if len(requestID) > 0 && requestID[0] != "" {
-		idPart = requestID[0]
+		idPart = ShortRequestID(requestID[0])
 	} else {
 		id := requestLogID.Add(1)
 		idPart = fmt.Sprintf("%d", id)
 	}
 
-	return fmt.Sprintf("%s-%s-%s.log", sanitized, timestamp, idPart)
+	// Defense in depth: the sanitizer already removes both separators, but the
+	// final component must never be able to climb out of the log directory.
+	name := fmt.Sprintf("%s-%s-%s.log", sanitized, timestamp, idPart)
+	return filepath.Base(name)
+}
+
+// createUniqueLogFile atomically opens a unique log file within dir. If a file with filename already exists,
+// it avoids overwriting by injecting an incrementing sequence number before the trailing request ID component.
+func createUniqueLogFile(dir, filename string) (*os.File, string, error) {
+	if filename == "" || filename == "." || filename == ".." || strings.ContainsAny(filename, `/\`) || strings.Contains(filename, "..") || filepath.Base(filename) != filename {
+		return nil, "", fmt.Errorf("invalid log filename: %q", filename)
+	}
+	ext := filepath.Ext(filename)
+	base := strings.TrimSuffix(filename, ext)
+	idx := strings.LastIndex(base, "-")
+	prefix := base
+	idPart := ""
+	if idx > 0 {
+		prefix = base[:idx]
+		idPart = base[idx+1:]
+	}
+
+	target := filepath.Join(dir, filename)
+	logFile, errOpen := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if errOpen == nil {
+		return logFile, target, nil
+	}
+	if !os.IsExist(errOpen) {
+		return nil, "", errOpen
+	}
+
+	for seq := 1; seq <= 1000; seq++ {
+		candidateName := fmt.Sprintf("%s_%d-%s%s", prefix, seq, idPart, ext)
+		candidatePath := filepath.Join(dir, candidateName)
+		logCandidate, errCandidate := os.OpenFile(candidatePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if errCandidate == nil {
+			return logCandidate, candidatePath, nil
+		}
+		if !os.IsExist(errCandidate) {
+			return nil, "", errCandidate
+		}
+	}
+	return nil, "", fmt.Errorf("too many conflicting log files for %s", filename)
 }
 
 // sanitizeForFilename replaces characters that are not safe for filenames.
@@ -318,22 +349,28 @@ func (l *FileRequestLogger) generateFilename(url string, requestID ...string) st
 // Returns:
 //   - string: A sanitized filename
 func (l *FileRequestLogger) sanitizeForFilename(path string) string {
-	// Replace slashes with hyphens
+	// Replace slashes with hyphens. Both separators are replaced because Windows
+	// treats "\\" as a path separator too: leaving it in place let a crafted
+	// request path escape the log directory via filepath.Join.
 	sanitized := strings.ReplaceAll(path, "/", "-")
+	sanitized = strings.ReplaceAll(sanitized, "\\", "-")
 
 	// Replace colons with hyphens
 	sanitized = strings.ReplaceAll(sanitized, ":", "-")
 
 	// Replace other problematic characters with hyphens
-	reg := regexp.MustCompile(`[<>:"|?*\s]`)
-	sanitized = reg.ReplaceAllString(sanitized, "-")
+	sanitized = sanitizeFilenameInvalidCharsPattern.ReplaceAllString(sanitized, "-")
+
+	// Never let a parent-directory sequence survive.
+	for strings.Contains(sanitized, "..") {
+		sanitized = strings.ReplaceAll(sanitized, "..", "-")
+	}
 
 	// Remove multiple consecutive hyphens
-	reg = regexp.MustCompile(`-+`)
-	sanitized = reg.ReplaceAllString(sanitized, "-")
+	sanitized = sanitizeFilenameMultiHyphenPattern.ReplaceAllString(sanitized, "-")
 
-	// Remove leading/trailing hyphens
-	sanitized = strings.Trim(sanitized, "-")
+	// Remove leading/trailing hyphens and dots
+	sanitized = strings.Trim(sanitized, "-.")
 
 	// Handle empty result
 	if sanitized == "" {

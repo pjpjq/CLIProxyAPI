@@ -2,141 +2,319 @@ package responses
 
 import (
 	"bytes"
-	"encoding/json"
+	"context"
+	"strconv"
+	"strings"
 
-	translatorcommon "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/common"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
+	"github.com/MoeForge/moego/ojson"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
-func ConvertOpenAIResponsesRequestToCodex(modelName string, inputRawJSON []byte, _ bool) []byte {
+func ConvertOpenAIResponsesRequestToCodex(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
+	doc, _, errConvert := convertOpenAIResponsesRequestToCodexDoc(modelName, inputRawJSON, stream)
+	if errConvert != nil || doc == nil {
+		return inputRawJSON, errConvert
+	}
+	return doc.Bytes(), nil
+}
+
+// ConvertOpenAIResponsesRequestToCodexDoc performs OpenAI Responses to Codex
+// request normalization in place on an *ojson.Doc without serializing the full
+// body when downstream stages continue mutating the document.
+func ConvertOpenAIResponsesRequestToCodexDoc(_ context.Context, req sdktranslator.RequestEnvelope) sdktranslator.RequestDocEnvelope {
+	doc, inputItems, errConvert := convertOpenAIResponsesRequestToCodexDoc(req.Model, req.Body, req.Stream)
+	return sdktranslator.RequestDocEnvelope{
+		Format:     req.Format,
+		Model:      req.Model,
+		Stream:     req.Stream,
+		Doc:        doc,
+		InputItems: inputItems,
+		ModelInfo:  req.ModelInfo,
+		Err:        errConvert,
+	}
+}
+
+func convertOpenAIResponsesRequestToCodexDoc(modelName string, inputRawJSON []byte, _ bool) (*ojson.Doc, []ojson.Result, error) {
 	rawJSON := inputRawJSON
+	var doc *ojson.Doc
+	ensureDoc := func() *ojson.Doc {
+		if doc == nil {
+			doc = ojson.NewDoc(rawJSON)
+		}
+		return doc
+	}
 
 	inputResult := util.GetGJSONBytesNoCopy(rawJSON, "input")
-	if inputResult.Type == gjson.String {
-		input, _ := sjson.SetBytes([]byte(`[{"type":"message","role":"user","content":[{"type":"input_text","text":""}]}]`), "0.content.0.text", inputResult.String())
-		rawJSON, _ = sjson.SetRawBytes(rawJSON, "input", input)
-		inputResult = util.GetGJSONBytesNoCopy(rawJSON, "input")
+	if inputResult.Type == ojson.String {
+		input, _ := ojson.SetBytes([]byte(`[{"type":"message","role":"user","content":[{"type":"input_text","text":""}]}]`), "0.content.0.text", inputResult.String())
+		_ = ensureDoc().SetRawBytes("input", input)
+		inputResult = util.ParseGJSONBytesNoCopy(input)
 	}
 
-	rawJSON = setCodexRequiredBool(rawJSON, "stream", true)
-	rawJSON = setCodexRequiredBool(rawJSON, "store", false)
-	rawJSON = setCodexRequiredBool(rawJSON, "parallel_tool_calls", true)
-	rawJSON = setCodexRequiredInclude(rawJSON)
-	// Codex Responses rejects token limit fields, so strip them out before forwarding.
-	rawJSON = deleteCodexRequestFields(rawJSON, "max_output_tokens", "max_completion_tokens", "temperature", "top_p")
-	if serviceTier := gjson.GetBytes(rawJSON, "service_tier"); serviceTier.Exists() && serviceTier.String() != "priority" {
-		rawJSON = deleteCodexRequestFields(rawJSON, "service_tier")
+	setCodexRequiredBoolDoc(rawJSON, ensureDoc, "stream", true)
+	setCodexRequiredBoolDoc(rawJSON, ensureDoc, "store", false)
+	if ojson.GetBytesNoCopy(rawJSON, "parallel_tool_calls").Type != ojson.False {
+		setCodexRequiredBoolDoc(rawJSON, ensureDoc, "parallel_tool_calls", true)
+	}
+	setCodexRequiredIncludeDoc(rawJSON, ensureDoc)
+	// Preserve max_output_tokens and fill it from legacy token limits when unset.
+	if maxOutputTokens := ojson.GetBytesNoCopy(rawJSON, "max_output_tokens"); !maxOutputTokens.Exists() || maxOutputTokens.Type == ojson.Null {
+		for _, path := range []string{"max_completion_tokens", "max_tokens"} {
+			if v := ojson.GetBytesNoCopy(rawJSON, path); v.Type == ojson.Number {
+				_ = ensureDoc().Set("max_output_tokens", v.Int())
+				break
+			}
+		}
+	}
+	deleteCodexRequestFieldsDoc(rawJSON, ensureDoc, "max_completion_tokens", "max_tokens", "temperature", "top_p")
+	if serviceTier := ojson.GetBytesNoCopy(rawJSON, "service_tier"); serviceTier.Exists() {
+		if tier := translatorcommon.NormalizeCodexServiceTier(serviceTier); tier == "" {
+			_ = ensureDoc().Delete("service_tier")
+		} else if serviceTier.String() != tier {
+			_ = ensureDoc().Set("service_tier", tier)
+		}
 	}
 
-	rawJSON = deleteCodexRequestFields(rawJSON, "truncation", "prompt_cache_options", "prompt_cache_retention")
-	rawJSON = stripCodexResponsesCacheBreakpoints(rawJSON)
-	rawJSON = applyResponsesCompactionCompatibility(rawJSON)
+	deleteCodexRequestFieldsDoc(rawJSON, ensureDoc, "truncation", "prompt_cache_options", "prompt_cache_retention")
+	inputResult = stripCodexResponsesCacheBreakpointsDoc(rawJSON, inputResult, ensureDoc)
+	applyResponsesCompactionCompatibilityDoc(rawJSON, ensureDoc)
 
 	// Delete the user field as it is not supported by the Codex upstream.
-	rawJSON = deleteCodexRequestFields(rawJSON, "user")
+	deleteCodexRequestFieldsDoc(rawJSON, ensureDoc, "user")
+
+	var editedInputIndices []int
+	markInputEdited := func(idx int) {
+		editedInputIndices = append(editedInputIndices, idx)
+	}
 
 	// Convert role "system" to "developer" in input array to comply with Codex API requirements.
-	rawJSON = convertSystemRoleToDeveloper(rawJSON)
-	rawJSON = normalizeCodexBuiltinTools(rawJSON)
+	convertSystemRoleToDeveloperDocWithCallback(inputResult, ensureDoc, markInputEdited)
+	normalizeCodexBuiltinToolsDoc(rawJSON, ensureDoc)
+	normalizeEmptyFunctionCallArgumentsDocWithCallback(inputResult, ensureDoc, markInputEdited)
+	translatorcommon.SanitizeOrphanResponsesToolOutputsInputDocWithCallback(inputResult, ensureDoc, markInputEdited)
 
-	return rawJSON
+	if doc == nil {
+		return nil, nil, nil
+	}
+	var inputItems []ojson.Result
+	if len(editedInputIndices) > 0 && inputResult.IsArray() {
+		inputItems = inputResult.Array()
+		for _, idx := range editedInputIndices {
+			if idx >= 0 && idx < len(inputItems) {
+				inputItems[idx] = doc.Get("input." + strconv.Itoa(idx))
+			}
+		}
+	}
+	return doc, inputItems, nil
 }
 
-func setCodexRequiredBool(rawJSON []byte, path string, value bool) []byte {
-	current := gjson.GetBytes(rawJSON, path)
-	if value && current.Type == gjson.True || !value && current.Type == gjson.False {
-		return rawJSON
-	}
-
-	updated, errSet := sjson.SetBytes(rawJSON, path, value)
-	if errSet != nil {
-		return rawJSON
-	}
-	return updated
+// normalizeEmptyFunctionCallArgumentsDoc rewrites blank string arguments on
+// history function_call items to "{}". Some Responses clients serialize
+// parameter-less tool calls as an empty string, which strict Codex Responses
+// upstreams reject with "`arguments` must be valid JSON". Only blank strings
+// are touched: non-empty strings (even invalid JSON) pass through unchanged
+// so other errors keep their original shape, and custom_tool_call items use
+// the separate input field and are never affected.
+func normalizeEmptyFunctionCallArgumentsDoc(inputResult ojson.Result, ensureDoc func() *ojson.Doc) {
+	normalizeEmptyFunctionCallArgumentsDocWithCallback(inputResult, ensureDoc, nil)
 }
 
-func setCodexRequiredInclude(rawJSON []byte) []byte {
-	current := gjson.GetBytes(rawJSON, "include")
-	values := current.Array()
-	if current.IsArray() && len(values) == 1 && values[0].Type == gjson.String && values[0].String() == "reasoning.encrypted_content" {
-		return rawJSON
+func normalizeEmptyFunctionCallArgumentsDocWithCallback(inputResult ojson.Result, ensureDoc func() *ojson.Doc, onEdit func(index int)) {
+	if !inputResult.IsArray() {
+		return
 	}
-
-	updated, errSet := sjson.SetRawBytes(rawJSON, "include", []byte(`["reasoning.encrypted_content"]`))
-	if errSet != nil {
-		return rawJSON
-	}
-	return updated
+	idx := 0
+	inputResult.ForEach(func(_, item ojson.Result) bool {
+		if item.IsObject() && item.Get("type").String() == "function_call" {
+			if args := item.Get("arguments"); args.Type == ojson.String && strings.TrimSpace(args.String()) == "" {
+				if errSet := ensureDoc().Set("input."+strconv.Itoa(idx)+".arguments", "{}"); errSet == nil && onEdit != nil {
+					onEdit(idx)
+				}
+			}
+		}
+		idx++
+		return true
+	})
 }
 
-func deleteCodexRequestFields(rawJSON []byte, paths ...string) []byte {
-	for _, path := range paths {
-		if !gjson.GetBytes(rawJSON, path).Exists() {
+func setCodexRequiredBoolDoc(rawJSON []byte, ensureDoc func() *ojson.Doc, path string, value bool) {
+	current := ojson.GetBytesNoCopy(rawJSON, path)
+	if value && current.Type == ojson.True || !value && current.Type == ojson.False {
+		return
+	}
+	_ = ensureDoc().Set(path, value)
+}
+
+const codexRequiredIncludeReasoning = "reasoning.encrypted_content"
+
+// codexAllowedOptionalIncludes lists the Codex-verified optional include values
+// preserved by the Responses-to-Codex translator in canonical order.
+var codexAllowedOptionalIncludes = [...]string{
+	"web_search_call.action.sources",
+	"web_search_call.results",
+	"output.encrypted_content",
+}
+
+func codexAllowedOptionalIncludeIndex(value string) int {
+	for i, allowed := range codexAllowedOptionalIncludes {
+		if value == allowed {
+			return i
+		}
+	}
+	return -1
+}
+
+func setCodexRequiredIncludeDoc(rawJSON []byte, ensureDoc func() *ojson.Doc) {
+	current := ojson.GetBytesNoCopy(rawJSON, "include")
+	var present [len(codexAllowedOptionalIncludes)]bool
+	hasOptional := false
+	if current.IsArray() {
+		values := current.Array()
+		hasReasoning := false
+		alreadyCanonical := len(values) > 0 && values[0].Type == ojson.String && values[0].String() == codexRequiredIncludeReasoning
+		lastOptionalIdx := -1
+		for i, value := range values {
+			if value.Type != ojson.String {
+				alreadyCanonical = false
+				continue
+			}
+			entry := value.String()
+			if entry == codexRequiredIncludeReasoning {
+				if i != 0 || hasReasoning {
+					alreadyCanonical = false
+				}
+				hasReasoning = true
+				continue
+			}
+			optIdx := codexAllowedOptionalIncludeIndex(entry)
+			if optIdx < 0 {
+				alreadyCanonical = false
+				continue
+			}
+			if present[optIdx] || optIdx <= lastOptionalIdx {
+				alreadyCanonical = false
+			}
+			present[optIdx] = true
+			hasOptional = true
+			lastOptionalIdx = optIdx
+		}
+		if alreadyCanonical && hasReasoning {
+			return
+		}
+	}
+
+	if !hasOptional {
+		_ = ensureDoc().SetRawBytes("include", []byte(`["reasoning.encrypted_content"]`))
+		return
+	}
+	encoded := make([]byte, 0, 128)
+	encoded = append(encoded, `["reasoning.encrypted_content"`...)
+	for i, allowed := range codexAllowedOptionalIncludes {
+		if !present[i] {
 			continue
 		}
-
-		updated, errDelete := sjson.DeleteBytes(rawJSON, path)
-		if errDelete == nil {
-			rawJSON = updated
-		}
+		encoded = append(encoded, `,"`...)
+		encoded = append(encoded, allowed...)
+		encoded = append(encoded, '"')
 	}
-	return rawJSON
+	encoded = append(encoded, ']')
+	_ = ensureDoc().SetRawBytes("include", encoded)
 }
 
-// stripCodexResponsesCacheBreakpoints removes any "prompt_cache_breakpoint" hint
-// attached to individual input[].content[] items. Some clients (e.g. GitHub
-// Copilot CLI) attach this field per content item when targeting the OpenAI
-// Responses format. Codex Responses rejects it outright:
-// {"error":{"message":"prompt_cache_breakpoint is not supported on this model", ...}}.
-// The top-level prompt_cache_options strip above does not cover this nested case.
-func stripCodexResponsesCacheBreakpoints(rawJSON []byte) []byte {
-	if !bytes.Contains(rawJSON, []byte(`"prompt_cache_breakpoint"`)) {
-		return rawJSON
+func deleteCodexRequestFieldsDoc(rawJSON []byte, ensureDoc func() *ojson.Doc, paths ...string) {
+	for _, path := range paths {
+		if !ojson.GetBytesNoCopy(rawJSON, path).Exists() {
+			continue
+		}
+		_ = ensureDoc().Delete(path)
 	}
+}
 
-	input := util.GetGJSONBytesNoCopy(rawJSON, "input")
+// stripCodexResponsesCacheBreakpointsDoc removes any "prompt_cache_breakpoint" hint
+// attached to input items: inside content-part arrays (message input[].content[]
+// and function_call_output input[].output[]) or as an item-level field. Some
+// clients (e.g. GitHub Copilot CLI) attach this field per content item when
+// targeting the OpenAI Responses format. Codex Responses rejects it outright:
+// {"error":{"message":"prompt_cache_breakpoint is not supported on this model", ...}}.
+// The top-level prompt_cache_options strip above does not cover these nested cases.
+func stripCodexResponsesCacheBreakpointsDoc(rawJSON []byte, input ojson.Result, ensureDoc func() *ojson.Doc) ojson.Result {
+	if !bytes.Contains(rawJSON, []byte(`"prompt_cache_breakpoint"`)) {
+		return input
+	}
 	if !input.IsArray() {
-		return rawJSON
+		return input
 	}
 
 	inputItems := input.Array()
 	if len(inputItems) == 0 {
-		return rawJSON
+		return input
 	}
 
-	changed := false
-	rebuiltInput := make([][]byte, 0, len(inputItems))
-	for _, item := range inputItems {
-		itemRaw := []byte(item.Raw)
-		content := item.Get("content")
-		if content.IsArray() {
-			updatedContent, contentChanged := stripPromptCacheBreakpointFromContent(content)
-			if contentChanged {
-				if updatedItem, errSet := sjson.SetRawBytes(itemRaw, "content", updatedContent); errSet == nil {
-					itemRaw = updatedItem
-					changed = true
-				}
+	var rebuiltInput [][]byte
+	startRebuild := func(idx int) {
+		if rebuiltInput != nil {
+			return
+		}
+		rebuiltInput = make([][]byte, 0, len(inputItems))
+		for i := 0; i < idx; i++ {
+			rebuiltInput = append(rebuiltInput, []byte(inputItems[i].Raw))
+		}
+	}
+	for idx, item := range inputItems {
+		if !strings.Contains(item.Raw, "prompt_cache_breakpoint") && !strings.Contains(item.Raw, "\\u") {
+			if rebuiltInput != nil {
+				rebuiltInput = append(rebuiltInput, []byte(item.Raw))
+			}
+			continue
+		}
+		var itemDoc *ojson.Doc
+		ensureItemDoc := func() *ojson.Doc {
+			if itemDoc == nil {
+				itemDoc = ojson.NewDocString(item.Raw)
+			}
+			return itemDoc
+		}
+		itemChanged := false
+		for _, arrayPath := range []string{"content", "output"} {
+			arrayResult := item.Get(arrayPath)
+			if !arrayResult.IsArray() {
+				continue
+			}
+			updatedArray, arrayChanged := stripPromptCacheBreakpointFromContent(arrayResult)
+			if !arrayChanged {
+				continue
+			}
+			if errSet := ensureItemDoc().SetRawBytes(arrayPath, updatedArray); errSet == nil {
+				itemChanged = true
 			}
 		}
-		rebuiltInput = append(rebuiltInput, itemRaw)
+		if item.Get("prompt_cache_breakpoint").Exists() {
+			if errDelete := ensureItemDoc().Delete("prompt_cache_breakpoint"); errDelete == nil {
+				itemChanged = true
+			}
+		}
+		if itemChanged && itemDoc != nil {
+			startRebuild(idx)
+			rebuiltInput = append(rebuiltInput, itemDoc.Bytes())
+		} else if rebuiltInput != nil {
+			rebuiltInput = append(rebuiltInput, []byte(item.Raw))
+		}
 	}
-	if !changed {
-		return rawJSON
+	if rebuiltInput == nil {
+		return input
 	}
 
-	updated, errSet := sjson.SetRawBytes(rawJSON, "input", translatorcommon.JoinRawArray(rebuiltInput))
-	if errSet != nil {
-		return rawJSON
-	}
-	return updated
+	joined := translatorcommon.JoinRawArray(rebuiltInput)
+	_ = ensureDoc().SetRawBytes("input", joined)
+	return util.ParseGJSONBytesNoCopy(joined)
 }
 
 // stripPromptCacheBreakpointFromContent removes "prompt_cache_breakpoint" from each
 // content part that carries it and reports whether anything changed.
-func stripPromptCacheBreakpointFromContent(content gjson.Result) ([]byte, bool) {
+func stripPromptCacheBreakpointFromContent(content ojson.Result) ([]byte, bool) {
 	parts := content.Array()
 	hasBreakpoint := false
 	for _, part := range parts {
@@ -154,7 +332,7 @@ func stripPromptCacheBreakpointFromContent(content gjson.Result) ([]byte, bool) 
 	for _, part := range parts {
 		partRaw := []byte(part.Raw)
 		if part.Get("prompt_cache_breakpoint").Exists() {
-			if updated, errDelete := sjson.DeleteBytes(partRaw, "prompt_cache_breakpoint"); errDelete == nil {
+			if updated, errDelete := ojson.DeleteBytes(partRaw, "prompt_cache_breakpoint"); errDelete == nil {
 				partRaw = updated
 				changed = true
 			}
@@ -175,13 +353,11 @@ func stripPromptCacheBreakpointFromContent(content gjson.Result) ([]byte, bool) 
 //
 // Compatibility strategy:
 // 1) Remove context_management before forwarding to Codex upstream.
-func applyResponsesCompactionCompatibility(rawJSON []byte) []byte {
-	if !gjson.GetBytes(rawJSON, "context_management").Exists() {
-		return rawJSON
+func applyResponsesCompactionCompatibilityDoc(rawJSON []byte, ensureDoc func() *ojson.Doc) {
+	if !ojson.GetBytesNoCopy(rawJSON, "context_management").Exists() {
+		return
 	}
-
-	rawJSON, _ = sjson.DeleteBytes(rawJSON, "context_management")
-	return rawJSON
+	_ = ensureDoc().Delete("context_management")
 }
 
 // convertSystemRoleToDeveloper traverses the input array and converts any message items
@@ -191,78 +367,63 @@ func convertSystemRoleToDeveloper(rawJSON []byte) []byte {
 	return convertSystemRoleToDeveloperWithInput(rawJSON, util.GetGJSONBytesNoCopy(rawJSON, "input"))
 }
 
-func convertSystemRoleToDeveloperWithInput(rawJSON []byte, inputResult gjson.Result) []byte {
+func convertSystemRoleToDeveloperDoc(inputResult ojson.Result, ensureDoc func() *ojson.Doc) {
+	convertSystemRoleToDeveloperDocWithCallback(inputResult, ensureDoc, nil)
+}
+
+func convertSystemRoleToDeveloperDocWithCallback(inputResult ojson.Result, ensureDoc func() *ojson.Doc, onEdit func(index int)) {
 	if !inputResult.IsArray() {
-		return rawJSON
+		return
 	}
-
-	inputItems := inputResult.Array()
-	if len(inputItems) == 0 {
-		return rawJSON
-	}
-
-	hasSystemRole := false
-	for _, item := range inputItems {
+	idx := 0
+	inputResult.ForEach(func(_, item ojson.Result) bool {
 		if item.IsObject() && item.Get("role").String() == "system" {
-			hasSystemRole = true
-			break
-		}
-	}
-	if !hasSystemRole {
-		return rawJSON
-	}
-
-	changed := false
-	rebuiltInput := make([]json.RawMessage, 0, len(inputItems))
-	for _, item := range inputItems {
-		itemRaw := []byte(item.Raw)
-		if item.IsObject() && item.Get("role").String() == "system" {
-			updatedItem, errSetItem := sjson.SetRawBytes(itemRaw, "role", []byte(`"developer"`))
-			if errSetItem != nil {
-				return rawJSON
+			if errSet := ensureDoc().Set("input."+strconv.Itoa(idx)+".role", "developer"); errSet == nil && onEdit != nil {
+				onEdit(idx)
 			}
-			itemRaw = updatedItem
-			changed = true
 		}
-		rebuiltInput = append(rebuiltInput, json.RawMessage(itemRaw))
-	}
-	if !changed {
-		return rawJSON
-	}
-
-	inputRaw, errMarshalInput := json.Marshal(rebuiltInput)
-	if errMarshalInput != nil {
-		return rawJSON
-	}
-	updated, errSetInput := sjson.SetRawBytes(rawJSON, "input", inputRaw)
-	if errSetInput != nil {
-		return rawJSON
-	}
-	return updated
+		idx++
+		return true
+	})
 }
 
-// normalizeCodexBuiltinTools rewrites legacy/preview built-in tool variants to the
+func convertSystemRoleToDeveloperWithInput(rawJSON []byte, inputResult ojson.Result) []byte {
+	var doc *ojson.Doc
+	ensureDoc := func() *ojson.Doc {
+		if doc == nil {
+			doc = ojson.NewDoc(rawJSON)
+		}
+		return doc
+	}
+	convertSystemRoleToDeveloperDoc(inputResult, ensureDoc)
+	if doc == nil {
+		return rawJSON
+	}
+	return doc.Bytes()
+}
+
+// normalizeCodexBuiltinToolsDoc rewrites legacy/preview built-in tool variants to the
 // stable names expected by the current Codex upstream.
-func normalizeCodexBuiltinTools(rawJSON []byte) []byte {
-	result := normalizeCodexBuiltinToolArray(rawJSON, "tools")
-	result = normalizeCodexBuiltinToolAtPath(result, "tool_choice.type")
-	return normalizeCodexBuiltinToolArray(result, "tool_choice.tools")
+func normalizeCodexBuiltinToolsDoc(rawJSON []byte, ensureDoc func() *ojson.Doc) {
+	normalizeCodexBuiltinToolArrayDoc(rawJSON, ensureDoc, "tools")
+	normalizeCodexBuiltinToolAtPathDoc(rawJSON, ensureDoc, "tool_choice.type")
+	normalizeCodexBuiltinToolArrayDoc(rawJSON, ensureDoc, "tool_choice.tools")
 }
 
-func normalizeCodexBuiltinToolArray(rawJSON []byte, path string) []byte {
-	tools := gjson.GetBytes(rawJSON, path)
+func normalizeCodexBuiltinToolArrayDoc(rawJSON []byte, ensureDoc func() *ojson.Doc, path string) {
+	tools := ojson.GetBytesNoCopy(rawJSON, path)
 	if !tools.IsArray() {
-		return rawJSON
+		return
 	}
 
 	changed := false
 	var toolItems [][]byte
-	tools.ForEach(func(_, tool gjson.Result) bool {
+	tools.ForEach(func(_, tool ojson.Result) bool {
 		item := []byte(tool.Raw)
 		currentType := tool.Get("type").String()
 		normalizedType := normalizeCodexBuiltinToolType(currentType)
 		if normalizedType != "" {
-			updated, errSetType := sjson.SetBytes(item, "type", normalizedType)
+			updated, errSetType := ojson.SetBytes(item, "type", normalizedType)
 			if errSetType == nil {
 				item = updated
 				changed = true
@@ -273,30 +434,24 @@ func normalizeCodexBuiltinToolArray(rawJSON []byte, path string) []byte {
 		return true
 	})
 	if !changed {
-		return rawJSON
+		return
 	}
 
-	updated, errSetTools := sjson.SetRawBytes(rawJSON, path, translatorcommon.JoinRawArray(toolItems))
-	if errSetTools != nil {
-		return rawJSON
-	}
-	return updated
+	_ = ensureDoc().SetRawBytes(path, translatorcommon.JoinRawArray(toolItems))
 }
 
-func normalizeCodexBuiltinToolAtPath(rawJSON []byte, path string) []byte {
-	currentType := gjson.GetBytes(rawJSON, path).String()
+func normalizeCodexBuiltinToolAtPathDoc(rawJSON []byte, ensureDoc func() *ojson.Doc, path string) {
+	currentType := ojson.GetBytesNoCopy(rawJSON, path).String()
 	normalizedType := normalizeCodexBuiltinToolType(currentType)
 	if normalizedType == "" {
-		return rawJSON
+		return
 	}
 
-	updated, err := sjson.SetBytes(rawJSON, path, normalizedType)
-	if err != nil {
-		return rawJSON
+	if errSet := ensureDoc().Set(path, normalizedType); errSet != nil {
+		return
 	}
 
 	log.Debugf("codex responses: normalized builtin tool type at %s from %q to %q", path, currentType, normalizedType)
-	return updated
 }
 
 // normalizeCodexBuiltinToolType centralizes the current known Codex Responses

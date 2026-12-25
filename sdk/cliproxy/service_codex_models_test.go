@@ -5,11 +5,103 @@ import (
 	"fmt"
 	"testing"
 
-	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	internalregistry "github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
-	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/config"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	internalregistry "github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
+
+func TestRegisterModelsForAuthCodexConfigurationUpdate(t *testing.T) {
+	capableID := ""
+	for _, model := range internalregistry.GetCodexProModels() {
+		if model.SupportConfigurationUpdate {
+			capableID = model.ID
+			break
+		}
+	}
+	if capableID == "" {
+		t.Fatal("expected an OAuth Codex model supporting configuration_update")
+	}
+
+	for index, testCase := range []struct {
+		name       string
+		models     []internalconfig.CodexModel
+		wantModels map[string]bool
+	}{
+		{
+			name:       "defaults do not inherit OAuth capability",
+			wantModels: map[string]bool{capableID: false},
+		},
+		{
+			name: "explicit per-model capability overrides OAuth",
+			models: []internalconfig.CodexModel{
+				{Name: capableID, Alias: capableID},
+				{Name: capableID, Alias: "configured-enabled", SupportConfigurationUpdate: true},
+			},
+			wantModels: map[string]bool{capableID: false, "configured-enabled": true},
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			modelRegistry := internalregistry.GetGlobalRegistry()
+			oauthID := fmt.Sprintf("codex-config-update-oauth-%d", index)
+			apiKeyID := fmt.Sprintf("codex-config-update-apikey-%d", index)
+			modelRegistry.UnregisterClient(oauthID)
+			modelRegistry.UnregisterClient(apiKeyID)
+			t.Cleanup(func() {
+				modelRegistry.UnregisterClient(apiKeyID)
+				modelRegistry.UnregisterClient(oauthID)
+			})
+
+			apiKey := fmt.Sprintf("config-update-key-%d", index)
+			service := &Service{cfg: &config.Config{CodexKey: []config.CodexKey{{APIKey: apiKey, Models: testCase.models}}}}
+			service.registerModelsForAuth(context.Background(), &coreauth.Auth{
+				ID: oauthID, Provider: "codex", Status: coreauth.StatusActive,
+				Attributes: map[string]string{"plan_type": "pro"},
+			})
+			service.registerModelsForAuth(context.Background(), &coreauth.Auth{
+				ID: apiKeyID, Provider: "codex", Status: coreauth.StatusActive,
+				Attributes: map[string]string{
+					coreauth.AttributeAPIKey: apiKey, coreauth.AttributeConfigIndex: "0",
+					coreauth.AttributeSource: "config:codex:test",
+				},
+			})
+
+			oauthModels := modelRegistry.GetModelsForClient(oauthID)
+			foundOAuth := false
+			for _, model := range oauthModels {
+				if model.ID == capableID {
+					foundOAuth = true
+					if !model.SupportConfigurationUpdate {
+						t.Fatalf("OAuth model %q lost configuration_update support", capableID)
+					}
+				}
+			}
+			if !foundOAuth {
+				t.Fatalf("OAuth model %q not registered", capableID)
+			}
+
+			seen := make(map[string]bool)
+			for _, model := range modelRegistry.GetModelsForClient(apiKeyID) {
+				if want, ok := testCase.wantModels[model.ID]; ok {
+					seen[model.ID] = true
+					if model.SupportConfigurationUpdate != want {
+						t.Errorf("API-key model %q configuration_update = %t, want %t", model.ID, model.SupportConfigurationUpdate, want)
+					}
+				}
+			}
+			for id := range testCase.wantModels {
+				if !seen[id] {
+					t.Errorf("API-key model %q not registered", id)
+				}
+			}
+			for _, model := range modelRegistry.GetAvailableModels("openai") {
+				if _, exposed := model["support_configuration_update"]; exposed {
+					t.Fatalf("public model list exposed configuration_update: %+v", model)
+				}
+			}
+		})
+	}
+}
 
 func TestRegisterModelsForAuthCodexAPIKeyModels(t *testing.T) {
 	defaultModels := internalregistry.GetCodexProModels()
@@ -29,7 +121,7 @@ func TestRegisterModelsForAuthCodexAPIKeyModels(t *testing.T) {
 			name:        "defaults without explicit models",
 			entry:       config.CodexKey{APIKey: "default-key"},
 			wantIDs:     codexModelIDSet(defaultModels),
-			wantPresent: []string{"gpt-image-1.5", "gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5"},
+			wantPresent: []string{"gpt-image-1.5", "gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.6"},
 		},
 		{
 			name: "only explicitly configured models",
@@ -40,7 +132,7 @@ func TestRegisterModelsForAuthCodexAPIKeyModels(t *testing.T) {
 				}},
 			},
 			wantIDs:    map[string]struct{}{"configured-codex": {}},
-			wantAbsent: []string{"gpt-image-1.5", "gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5"},
+			wantAbsent: []string{"gpt-image-1.5", "gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.6"},
 		},
 		{
 			name: "exclusions apply to defaults",
@@ -245,7 +337,7 @@ func TestRegisterConfigAPIKeyAuthsCodexModelModes(t *testing.T) {
 					t.Errorf("missing registered model %q", modelID)
 				}
 			}
-			for _, modelID := range []string{"gpt-image-1.5", "gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5"} {
+			for _, modelID := range []string{"gpt-image-1.5", "gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.6"} {
 				_, registered := registeredIDs[modelID]
 				if registered != testCase.wantImages {
 					t.Errorf("registered model %q = %t, want %t", modelID, registered, testCase.wantImages)
@@ -257,6 +349,70 @@ func TestRegisterConfigAPIKeyAuthsCodexModelModes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRegisterModelsForAuthCodexFileBackedAPIKeyUsesDefaultModels(t *testing.T) {
+	defaultModels := internalregistry.GetCodexProModels()
+	if len(defaultModels) < 2 {
+		t.Fatalf("expected at least 2 Codex Pro default models, got %d", len(defaultModels))
+	}
+	globalExcluded := defaultModels[0].ID
+	credExcluded := defaultModels[1].ID
+
+	authID := "codex-file-apikey.json"
+	modelRegistry := internalregistry.GetGlobalRegistry()
+	modelRegistry.UnregisterClient(authID)
+	t.Cleanup(func() { modelRegistry.UnregisterClient(authID) })
+
+	service := &Service{cfg: &config.Config{
+		CodexKey: []config.CodexKey{{
+			APIKey: "unrelated-config-key",
+			Models: []internalconfig.CodexModel{{Name: "config-only-model"}},
+		}},
+		OAuthExcludedModels: map[string][]string{
+			"codex": {globalExcluded},
+		},
+	}}
+	auth := &coreauth.Auth{
+		ID:       authID,
+		Provider: "codex",
+		FileName: authID,
+		Status:   coreauth.StatusActive,
+		Attributes: map[string]string{
+			coreauth.AttributeAuthKind:      coreauth.AuthKindAPIKey,
+			coreauth.AttributePath:          "/tmp/" + authID,
+			coreauth.AttributeSource:        "/tmp/" + authID,
+			coreauth.AttributeSourceBackend: coreauth.AuthSourceFile,
+			"plan_type":                     "free",
+			"excluded_models":               credExcluded,
+		},
+		Metadata: map[string]any{
+			"type":         "codex",
+			"auth_kind":    "apikey",
+			"access_token": "static-codex-key",
+		},
+	}
+
+	service.registerModelsForAuth(context.Background(), auth)
+	registered := modelRegistry.GetModelsForClient(authID)
+	if len(registered) == 0 {
+		t.Fatal("file-backed Codex API-key auth registered 0 models, want default Codex API-key catalog")
+	}
+	gotIDs := codexModelIDSet(registered)
+	if _, ok := gotIDs[globalExcluded]; !ok {
+		t.Errorf("global oauth-excluded-models unexpectedly excluded %q from file-backed apikey auth", globalExcluded)
+	}
+	if _, ok := gotIDs[credExcluded]; ok {
+		t.Errorf("per-credential excluded_models failed to exclude %q", credExcluded)
+	}
+	if _, ok := gotIDs["config-only-model"]; ok {
+		t.Error("file-backed Codex API-key auth unexpectedly inherited unrelated config codex-api-key models")
+	}
+	for _, model := range registered {
+		if model != nil && model.SupportConfigurationUpdate {
+			t.Errorf("file-backed Codex API-key model %q inherited SupportConfigurationUpdate=true", model.ID)
+		}
 	}
 }
 
