@@ -20,6 +20,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -29,6 +30,7 @@ type prewarmSessionTrackingExecutor struct {
 
 	mu                 sync.Mutex
 	streamCalls        int
+	lastStreamCtx      context.Context
 	payloads           [][]byte
 	models             []string
 	sessionIDs         []string
@@ -47,6 +49,7 @@ func (e *prewarmSessionTrackingExecutor) Execute(context.Context, *coreauth.Auth
 func (e *prewarmSessionTrackingExecutor) ExecuteStream(ctx context.Context, _ *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
 	e.mu.Lock()
 	e.streamCalls++
+	e.lastStreamCtx = ctx
 	callNum := e.streamCalls
 	e.payloads = append(e.payloads, bytes.Clone(req.Payload))
 	e.models = append(e.models, req.Model)
@@ -734,6 +737,14 @@ func TestResponsesWebsocketLocalPrewarmAfterWSSwitchToPluginRoute(t *testing.T) 
 		}
 		if got := ojson.GetBytesNoCopy(resp3, "type").String(); got != wsEventTypeCompleted {
 			t.Fatalf("turn 3 type = %q, want %q", got, wsEventTypeCompleted)
+		}
+
+		// ReadMessage can return before the server releases writeMu, when a disconnect would hard-close the socket.
+		codexExec.mu.Lock()
+		reentryCtx := codexExec.lastStreamCtx
+		codexExec.mu.Unlock()
+		if err, tracked := usage.WaitStreamDelivery(reentryCtx); !tracked || err != nil {
+			t.Fatalf("turn 3 delivery: tracked=%t, err=%v", tracked, err)
 		}
 
 		// Trigger an upstream disconnect on the replacement session channel and verify downstream receives 1009.
