@@ -3,7 +3,8 @@ package translator
 import (
 	"context"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
+	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
 // RequestEnvelope represents a request in the translation pipeline.
@@ -13,6 +14,28 @@ type RequestEnvelope struct {
 	Stream    bool
 	Body      []byte
 	ModelInfo *registry.ModelInfo
+	// ConfigurationUpdatesChanged reports that a plugin normalizer modified Responses updates.
+	ConfigurationUpdatesChanged bool
+	// Err is a request-scoped translation failure. Callers must not send Body upstream when it is set.
+	Err error
+}
+
+// RequestDocEnvelope carries a translated request as an in-place *ojson.Doc so
+// downstream stages can continue mutating before a single final serialization.
+type RequestDocEnvelope struct {
+	Format Format
+	Model  string
+	Stream bool
+	Doc    *ojson.Doc
+	// InputItems optionally holds the current elements of a top-level "input"
+	// JSON array when nested input items were edited in place on Doc, allowing
+	// callers to inspect items without re-materializing the full input array.
+	InputItems []ojson.Result
+	ModelInfo  *registry.ModelInfo
+	// ConfigurationUpdatesChanged reports that a plugin normalizer modified Responses updates.
+	ConfigurationUpdatesChanged bool
+	// Err is a request-scoped translation failure. Callers must not send Doc upstream when it is set.
+	Err error
 }
 
 // ResponseEnvelope represents a response in the translation pipeline.

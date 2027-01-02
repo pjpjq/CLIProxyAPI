@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/home"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executionregistry"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 func TestPickNextViaHomeDoesNotReusePinnedWebsocketAuthWithoutSelection(t *testing.T) {
@@ -32,7 +32,7 @@ func TestPickNextViaHomeDoesNotReusePinnedWebsocketAuthWithoutSelection(t *testi
 	auth.EnsureIndex()
 	manager.rememberHomeRuntimeAuth("session-1", auth)
 	cachedAuth, ok := manager.GetExecutionSessionAuthByID("session-1", "home-auth-1")
-	if !ok || cachedAuth == nil || !authWebsocketsEnabled(cachedAuth) {
+	if !ok || cachedAuth == nil || !AuthWebsocketsEnabled(cachedAuth) {
 		t.Fatalf("GetExecutionSessionAuthByID() did not expose remembered websocket home auth: auth=%#v ok=%v", cachedAuth, ok)
 	}
 

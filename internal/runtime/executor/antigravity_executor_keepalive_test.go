@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
-	sdktranslator "github.com/router-for-me/CLIProxyAPI/v7/sdk/translator"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 // TestAntigravityBuildRequestKeepsConnectionAlive guards the regression where the
@@ -138,6 +138,9 @@ func TestAntigravityCountTokensReusesUpstreamConnection(t *testing.T) {
 		remotes[r.RemoteAddr]++
 		connectionHeaders = append(connectionHeaders, r.Header.Get("Connection"))
 		mu.Unlock()
+		if got := r.Header.Get("X-Aicode-Account-Track"); got != "consumer" {
+			t.Errorf("countTokens account track = %q, want consumer", got)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"totalTokens":7}`))
 	}))
@@ -157,6 +160,7 @@ func TestAntigravityCountTokensReusesUpstreamConnection(t *testing.T) {
 		Provider:   "antigravity",
 		Attributes: map[string]string{"base_url": server.URL},
 		Metadata: map[string]any{
+			"oauth_client": "unified",
 			"access_token": "token",
 			"project_id":   "project-1",
 			"expired":      time.Now().Add(time.Hour).Format(time.RFC3339),

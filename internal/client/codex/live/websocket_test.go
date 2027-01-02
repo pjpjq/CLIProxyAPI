@@ -1,7 +1,6 @@
 package live
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,11 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executionregistry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 )
 
 func TestHandleDirectWebsocketRejectsClientSecretModelMismatch(t *testing.T) {
@@ -67,7 +67,8 @@ func TestHandleDirectWebsocketForwardsUnauthorizedHomeHandshakeWithoutRefresh(t 
 			}
 			manager := auth.NewManager(nil, nil, nil)
 			manager.SetConfig(runtimeConfig)
-			manager.PublishHomeDispatch(&homeDispatcher{}, executionregistry.New(), 1)
+			usageCapture := registerHomeUnauthorizedUsageCapture(t, t.Name(), t.Name())
+			manager.PublishHomeDispatch(&homeDispatcher{authID: t.Name()}, executionregistry.New(), 1)
 			executor := &captureExecutor{}
 			manager.RegisterExecutor(executor)
 			handler := NewHandler(manager, runtimeConfig)
@@ -106,6 +107,10 @@ func TestHandleDirectWebsocketForwardsUnauthorizedHomeHandshakeWithoutRefresh(t 
 			}
 			if got := <-upstreamAuthorization; got != "Bearer home-live-token" {
 				t.Fatalf("upstream Authorization = %q, want original Home token", got)
+			}
+			record := usageCapture.wait(t)
+			if record.UpstreamOrigin != "ws"+strings.TrimPrefix(upstreamServer.URL, "http") || record.UpstreamEndpoint != "/v1/realtime" || record.UpstreamTransport != "websocket" {
+				t.Errorf("rejected handshake destination = %+v", record.UpstreamTarget)
 			}
 			if tc.truncatedResponse {
 				select {

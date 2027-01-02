@@ -3,7 +3,7 @@ package config
 import (
 	"fmt"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/credentialweight"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
 	"gopkg.in/yaml.v3"
 )
 
@@ -19,32 +19,27 @@ func ValidateCredentialWeight(weight *int) error {
 	return errNormalize
 }
 
-func validateCredentialWeightYAML(data []byte) error {
-	var document yaml.Node
-	if errUnmarshal := yaml.Unmarshal(data, &document); errUnmarshal != nil {
-		return nil
+func validateCredentialWeightsNode(node *yaml.Node) error {
+	root, err := flattenV8(node)
+	if err != nil {
+		return err
 	}
-	if len(document.Content) == 0 {
-		return nil
-	}
-	root := document.Content[0]
-	families := map[string]struct{}{
-		"gemini-api-key": {}, "interactions-api-key": {}, "claude-api-key": {},
-		"vertex-api-key": {}, "codex-api-key": {}, "xai-api-key": {}, "meta-api-key": {},
+	families := make(map[string]bool, len(v8KeyFamilies))
+	for _, family := range v8KeyFamilies {
+		families[family.old] = true
 	}
 	for index := 0; root != nil && root.Kind == yaml.MappingNode && index+1 < len(root.Content); index += 2 {
 		name := root.Content[index].Value
 		value := root.Content[index+1]
-		if _, ok := families[name]; ok {
-			if errValidate := validateWeightSequenceNode(value, name); errValidate != nil {
-				return errValidate
-			}
+		if !families[name] {
 			continue
 		}
 		if name == "openai-compatibility" {
 			if errValidate := validateOpenAICompatibilityWeightNodes(value); errValidate != nil {
 				return errValidate
 			}
+		} else if errValidate := validateWeightSequenceNode(value, name); errValidate != nil {
+			return errValidate
 		}
 	}
 	return nil

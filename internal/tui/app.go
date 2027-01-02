@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -43,6 +44,11 @@ type App struct {
 
 	client *Client
 
+	// fatalErr records a non-recoverable startup failure (e.g. the target does
+	// not expose a supported management API) so Run can exit non-zero after the
+	// Bubble Tea program ends.
+	fatalErr error
+
 	width  int
 	height int
 	ready  bool
@@ -52,12 +58,18 @@ type App struct {
 }
 
 type authConnectMsg struct {
-	cfg map[string]any
-	err error
+	cfg   map[string]any
+	err   error
+	fatal error // non-nil when the server cannot serve the management API at all
 }
 
-// NewApp creates the root TUI application model.
+// NewApp creates the root TUI application model targeting localhost on the given port.
 func NewApp(port int, secretKey string, hook *LogHook) App {
+	return NewAppWithBaseURL(fmt.Sprintf("http://127.0.0.1:%d", port), secretKey, hook)
+}
+
+// NewAppWithBaseURL creates the root TUI application model targeting the specified management base URL.
+func NewAppWithBaseURL(baseURL string, secretKey string, hook *LogHook) App {
 	standalone := hook != nil
 	authRequired := !standalone
 	ti := textinput.New()
@@ -67,7 +79,7 @@ func NewApp(port int, secretKey string, hook *LogHook) App {
 	ti.SetValue(strings.TrimSpace(secretKey))
 	ti.Focus()
 
-	client := NewClient(port, secretKey)
+	client := NewClientWithBaseURL(baseURL, secretKey)
 	app := App{
 		activeTab:     tabDashboard,
 		standalone:    standalone,
@@ -96,6 +108,9 @@ func NewApp(port int, secretKey string, hook *LogHook) App {
 }
 
 func (a App) Init() tea.Cmd {
+	if a.fatalErr != nil {
+		return tea.Quit
+	}
 	if !a.authenticated {
 		return textinput.Blink
 	}
@@ -130,6 +145,10 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case authConnectMsg:
 		a.authConnecting = false
+		if msg.fatal != nil {
+			a.fatalErr = msg.fatal
+			return a, tea.Quit
+		}
 		if msg.err != nil {
 			a.authError = fmt.Sprintf(T("auth_gate_connect_fail"), msg.err.Error())
 			return a, nil
@@ -479,20 +498,44 @@ func (a App) connectWithPassword(password string) tea.Cmd {
 	return func() tea.Msg {
 		a.client.SetSecretKey(password)
 		cfg, errGetConfig := a.client.GetConfig()
-		return authConnectMsg{cfg: cfg, err: errGetConfig}
+		if errGetConfig == nil {
+			return authConnectMsg{cfg: cfg}
+		}
+		if errors.Is(errGetConfig, ErrManagementUnsupported) {
+			return authConnectMsg{err: errGetConfig, fatal: errGetConfig}
+		}
+		return authConnectMsg{err: errGetConfig}
 	}
 }
 
-// Run starts the TUI application.
+// Run starts the TUI application targeting localhost on the given port.
 // output specifies where bubbletea renders. If nil, defaults to os.Stdout.
 func Run(port int, secretKey string, hook *LogHook, output io.Writer) error {
+	return RunWithBaseURL(fmt.Sprintf("http://127.0.0.1:%d", port), secretKey, hook, output)
+}
+
+// RunWithBaseURL starts the TUI application targeting the specified management base URL.
+// output specifies where bubbletea renders. If nil, defaults to os.Stdout.
+func RunWithBaseURL(baseURL string, secretKey string, hook *LogHook, output io.Writer) error {
 	if output == nil {
 		output = os.Stdout
 	}
-	app := NewApp(port, secretKey, hook)
+	app := NewAppWithBaseURL(baseURL, secretKey, hook)
+	// Fail fast if v8 is absent. Transient failures can be retried at the prompt.
+	if hook == nil {
+		if err := app.client.CheckManagementSupport(); errors.Is(err, ErrManagementUnsupported) {
+			return err
+		}
+	}
 	p := tea.NewProgram(app, tea.WithAltScreen(), tea.WithOutput(output))
-	_, err := p.Run()
-	return err
+	final, err := p.Run()
+	if err != nil {
+		return err
+	}
+	if app2, ok := final.(App); ok {
+		return app2.fatalErr
+	}
+	return app.fatalErr
 }
 
 func (a App) broadcastToAllTabs(msg tea.Msg) (tea.Model, tea.Cmd) {

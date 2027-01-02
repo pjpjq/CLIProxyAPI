@@ -8,9 +8,9 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executionregistry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 )
 
 func TestHandleHangupForwardsPinnedOAuthCall(t *testing.T) {
@@ -95,15 +95,15 @@ func TestHandleHangupReportsUnauthorizedWhenResponseReadFails(t *testing.T) {
 	}
 	manager := auth.NewManager(nil, nil, nil)
 	manager.SetConfig(runtimeConfig)
-	manager.PublishHomeDispatch(&homeDispatcher{}, executionregistry.New(), 1)
+	manager.PublishHomeDispatch(&homeDispatcher{authID: t.Name()}, executionregistry.New(), 1)
 	executor := &captureExecutor{
 		statusCode:   http.StatusUnauthorized,
 		responseBody: &errorResponseBody{payload: []byte(upstreamError)},
 	}
 	manager.RegisterExecutor(executor)
-	usageCapture := registerHomeUnauthorizedUsageCapture(t, t.Name(), "home-codex-live")
+	usageCapture := registerHomeUnauthorizedUsageCapture(t, t.Name(), t.Name())
 	handler := NewHandler(manager, runtimeConfig)
-	handler.sessions.put("call-123", liveSession{authID: "home-codex-live", model: defaultLiveModel})
+	handler.sessions.put("call-123", liveSession{authID: t.Name(), model: defaultLiveModel})
 
 	router := gin.New()
 	var apiResponse []byte
@@ -122,11 +122,14 @@ func TestHandleHangupReportsUnauthorizedWhenResponseReadFails(t *testing.T) {
 		t.Fatalf("status = %d, want %d; body=%s", recorder.Code, http.StatusBadGateway, recorder.Body.String())
 	}
 	record := usageCapture.wait(t)
+	if record.UpstreamOrigin != "https://api.openai.com" || record.UpstreamEndpoint != "POST /v1/realtime/calls/call-123/hangup" || record.UpstreamTransport != "http" {
+		t.Errorf("rejected hangup destination = %+v", record.UpstreamTarget)
+	}
 	if record.Fail.StatusCode != http.StatusUnauthorized || record.Fail.Body != upstreamError {
 		t.Fatalf("Home unauthorized failure = status %d body %q, want status 401 body %q", record.Fail.StatusCode, record.Fail.Body, upstreamError)
 	}
-	if !strings.Contains(string(apiResponse), upstreamError) || !strings.Contains(string(apiResponse), io.ErrUnexpectedEOF.Error()) {
-		t.Fatalf("API_RESPONSE = %q, want upstream body and read error", apiResponse)
+	if !strings.Contains(string(apiResponse), upstreamError) || strings.Contains(string(apiResponse), io.ErrUnexpectedEOF.Error()) {
+		t.Fatalf("API_RESPONSE = %q, want upstream body without local read error", apiResponse)
 	}
 	if executor.refreshCalls.Load() != 0 || executor.httpCalls.Load() != 1 {
 		t.Fatalf("refresh/http calls = %d/%d, want 0/1", executor.refreshCalls.Load(), executor.httpCalls.Load())

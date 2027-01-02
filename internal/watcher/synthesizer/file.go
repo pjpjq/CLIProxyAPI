@@ -2,18 +2,18 @@ package synthesizer
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/auth/codex"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/MoeForge/moego/json"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -35,7 +35,10 @@ func (s *FileSynthesizer) Synthesize(ctx *SynthesisContext) ([]*coreauth.Auth, e
 
 	entries, err := os.ReadDir(ctx.AuthDir)
 	if err != nil {
-		// Not an error if directory doesn't exist
+		// A missing directory holds no auths; any other read failure keeps the loaded ones.
+		if !errors.Is(err, fs.ErrNotExist) {
+			ctx.RecordIncompleteFile(ctx.AuthDir)
+		}
 		return out, nil
 	}
 
@@ -49,10 +52,17 @@ func (s *FileSynthesizer) Synthesize(ctx *SynthesisContext) ([]*coreauth.Auth, e
 		}
 		full := filepath.Join(ctx.AuthDir, name)
 		data, errRead := os.ReadFile(full)
-		if errRead != nil || len(data) == 0 {
+		if errRead != nil {
+			if !errors.Is(errRead, fs.ErrNotExist) {
+				ctx.RecordIncompleteFile(full)
+			}
 			continue
 		}
-		auths, errSynthesize := synthesizeFileAuths(ctx, full, data)
+		if !json.Valid(data) {
+			ctx.RecordIncompleteFile(full)
+			continue
+		}
+		auths, _, errSynthesize := synthesizeFileAuths(ctx, full, data)
 		if errSynthesize != nil {
 			log.WithError(errSynthesize).Warnf("skipping auth file %s", name)
 			continue
@@ -68,48 +78,107 @@ func (s *FileSynthesizer) Synthesize(ctx *SynthesisContext) ([]*coreauth.Auth, e
 // SynthesizeAuthFile generates Auth entries for one auth JSON file payload.
 // It shares exactly the same mapping behavior as FileSynthesizer.Synthesize.
 func SynthesizeAuthFile(ctx *SynthesisContext, fullPath string, data []byte) ([]*coreauth.Auth, error) {
+	auths, _, errSynthesize := synthesizeFileAuths(ctx, fullPath, data)
+	return auths, errSynthesize
+}
+
+// SynthesizeAuthFileDetailed generates Auth entries for one auth JSON file payload
+// and reports whether a plugin auth parser claimed the file.
+func SynthesizeAuthFileDetailed(ctx *SynthesisContext, fullPath string, data []byte) ([]*coreauth.Auth, bool, error) {
 	return synthesizeFileAuths(ctx, fullPath, data)
 }
 
-func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([]*coreauth.Auth, error) {
+func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([]*coreauth.Auth, bool, error) {
 	if ctx == nil || len(data) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	now := ctx.Now
-	cfg := ctx.Config
-	var metadata map[string]any
-	if errUnmarshal := json.Unmarshal(data, &metadata); errUnmarshal != nil {
-		return nil, nil
+	metadata, perAccountExcluded, errMetadata := sdkauth.DecodeOAuthFileMetadata(data, false)
+	if metadata == nil {
+		if ctx.StrictFileParsing {
+			return nil, false, fmt.Errorf("parse auth file: %w", errMetadata)
+		}
+		return nil, false, nil
 	}
-	coreauth.NormalizeCredentialMetadata(metadata)
-	if errWeight := coreauth.ValidateAuthWeight(&coreauth.Auth{Metadata: metadata}); errWeight != nil {
-		return nil, fmt.Errorf("invalid weight in %s: %w", filepath.Base(fullPath), errWeight)
+	if errMetadata != nil {
+		if !errors.Is(errMetadata, sdkauth.ErrInvalidOAuthExclusions) {
+			return nil, false, fmt.Errorf("auth file %s: %w", filepath.Base(fullPath), errMetadata)
+		}
+		log.WithError(errMetadata).Warnf("ignoring invalid excluded models in auth file %s", filepath.Base(fullPath))
 	}
-	t, _ := metadata["type"].(string)
-	provider := strings.ToLower(strings.TrimSpace(t))
-	if provider == "gemini" {
-		provider = "gemini-cli"
-	}
+	provider, pluginRequired := sdkauth.OAuthFileProvider(metadata)
+	defaultID := fileRelativeAuthID(ctx.AuthDir, fullPath)
+	defaultFileName := filepath.Base(fullPath)
 	if ctx.PluginAuthParser != nil {
 		auths, handled, errParse := parsePluginFileAuths(ctx.PluginAuthParser, pluginapi.AuthParseRequest{
 			Provider: provider,
 			Path:     fullPath,
-			FileName: filepath.Base(fullPath),
+			FileName: defaultFileName,
 			RawJSON:  data,
-		})
+		}, ctx.AuthDir)
+		if errParse != nil && ctx.StrictFileParsing {
+			return nil, false, fmt.Errorf("parse plugin auth file: %w", errParse)
+		}
 		if errParse == nil && handled {
+			if ctx.StrictFileParsing {
+				for _, auth := range auths {
+					if auth == nil {
+						continue
+					}
+					if errWeight := coreauth.ValidateAuthWeight(auth); errWeight != nil {
+						return nil, true, fmt.Errorf("invalid plugin auth weight in %s: %w", defaultFileName, errWeight)
+					}
+				}
+			}
 			auths = compactPluginAuths(auths)
 			if len(auths) == 0 {
-				return nil, nil
+				return nil, true, nil
 			}
-			perAccountExcluded := extractExcludedModelsFromMetadata(metadata)
-			perAccountModelAliases := extractOAuthModelAliasesFromMetadata(metadata)
-			disabled, _ := metadata["disabled"].(bool)
+			filePortalHint := ""
+			for _, key := range []string{"oauth_provider", "portal"} {
+				if raw, ok := metadata[key].(string); ok {
+					if hint := strings.ToLower(strings.TrimSpace(raw)); hint != "" {
+						filePortalHint = hint
+						break
+					}
+				}
+			}
 			for index, auth := range auths {
 				if auth == nil {
 					continue
 				}
+				auth.FileName = strings.TrimSpace(auth.FileName)
+				if auth.FileName == "" {
+					auth.FileName = defaultFileName
+				}
+				auth.ID = strings.TrimSpace(auth.ID)
+				if auth.ID == "" {
+					auth.ID = defaultID
+				}
 				coreauth.NormalizeCredentialMetadata(auth.Metadata)
+				if filePortalHint != "" {
+					hasPortalHint := false
+					for _, key := range []string{"oauth_provider", "portal"} {
+						raw, _ := auth.Metadata[key].(string)
+						if strings.TrimSpace(auth.Attributes[key]) != "" || strings.TrimSpace(raw) != "" {
+							hasPortalHint = true
+							break
+						}
+					}
+					if !hasPortalHint {
+						if auth.Metadata == nil {
+							auth.Metadata = make(map[string]any)
+						}
+						if auth.Attributes == nil {
+							auth.Attributes = make(map[string]string)
+						}
+						auth.Metadata["oauth_provider"] = filePortalHint
+						auth.Attributes["oauth_provider"] = filePortalHint
+						if setter, ok := auth.Storage.(interface{ SetMetadata(map[string]any) }); ok {
+							setter.SetMetadata(auth.Metadata)
+						}
+					}
+				}
 				if len(auths) > 1 {
 					coreauth.MarkPluginVirtualAuth(auth, fullPath, index)
 				}
@@ -121,135 +190,116 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 				auth.Attributes[coreauth.AttributePath] = fullPath
 				auth.Attributes[coreauth.AttributeSource] = fullPath
 				auth.Attributes[coreauth.AttributeSourceBackend] = coreauth.AuthSourceFile
-				if disabled {
-					auth.Disabled = true
-					auth.Status = coreauth.StatusDisabled
-					if auth.Metadata == nil {
-						auth.Metadata = make(map[string]any)
+				if errWeight := sdkauth.ApplyOAuthFileMetadata(auth, metadata, true); errWeight != nil {
+					return nil, true, fmt.Errorf("invalid plugin auth weight in %s: %w", defaultFileName, errWeight)
+				}
+				if _, inherited := auth.Attributes[coreauth.AttributeFilePriority]; inherited {
+					if setter, ok := auth.Storage.(interface{ SetMetadata(map[string]any) }); ok {
+						setter.SetMetadata(auth.Metadata)
 					}
-					auth.Metadata["disabled"] = true
 				}
-				if p, ok := metadata["proxy_url"].(string); ok && auth.ProxyURL == "" {
-					auth.ProxyURL = strings.TrimSpace(p)
-				}
-				if pref, ok := metadata["prefix"].(string); ok && auth.Prefix == "" {
-					auth.Prefix = strings.Trim(strings.TrimSpace(pref), "/")
-				}
-				if errWeight := coreauth.ApplyAuthWeightMetadata(auth, metadata); errWeight != nil {
-					return nil, fmt.Errorf("invalid plugin auth weight in %s: %w", filepath.Base(fullPath), errWeight)
-				}
-				coreauth.SetOAuthModelAliasesAttribute(auth, perAccountModelAliases)
-				ApplyAuthExcludedModelsMeta(auth, cfg, perAccountExcluded, "oauth")
-				coreauth.ApplyCustomHeadersFromMetadata(auth)
-				applyFingerprintProfileAttribute(auth, metadata)
+				coreauth.InheritFileAuthKind(auth, metadata)
+				ApplyAuthExcludedModelsMeta(auth, perAccountExcluded, resolveSynthesizedFileAuthKind(auth))
+				auth.BindFileSnapshot(fullPath, data)
 			}
-			return auths, nil
+			return auths, true, nil
 		}
 	}
-	if provider == "" || provider == "gemini-cli" {
-		return nil, nil
+	if provider == "" || pluginRequired {
+		return nil, false, nil
 	}
-	label := provider
-	if email, _ := metadata["email"].(string); email != "" {
-		label = email
-	}
+	provider, label := sdkauth.OAuthFileIdentity(provider, metadata)
 	// Use relative path under authDir as ID to stay consistent with the file-based token store.
-	id := fullPath
-	if strings.TrimSpace(ctx.AuthDir) != "" {
-		if rel, errRel := filepath.Rel(ctx.AuthDir, fullPath); errRel == nil && rel != "" {
-			id = rel
-		}
-	}
-	if runtime.GOOS == "windows" {
-		id = strings.ToLower(id)
-	}
-
-	proxyURL := ""
-	if p, ok := metadata["proxy_url"].(string); ok {
-		proxyURL = p
-	}
-
-	prefix := ""
-	if rawPrefix, ok := metadata["prefix"].(string); ok {
-		trimmed := strings.TrimSpace(rawPrefix)
-		trimmed = strings.Trim(trimmed, "/")
-		if trimmed != "" && !strings.Contains(trimmed, "/") {
-			prefix = trimmed
-		}
-	}
-
-	disabled, _ := metadata["disabled"].(bool)
-	status := coreauth.StatusActive
-	if disabled {
-		status = coreauth.StatusDisabled
-	}
-
-	// Read per-account excluded models from the OAuth JSON file.
-	perAccountExcluded := extractExcludedModelsFromMetadata(metadata)
-	perAccountModelAliases := extractOAuthModelAliasesFromMetadata(metadata)
+	id := defaultID
 
 	a := &coreauth.Auth{
 		ID:       id,
+		FileName: filepath.Base(fullPath),
 		Provider: provider,
 		Label:    label,
-		Prefix:   prefix,
-		Status:   status,
-		Disabled: disabled,
+		Status:   coreauth.StatusActive,
 		Attributes: map[string]string{
 			coreauth.AttributeSource:        fullPath,
 			coreauth.AttributePath:          fullPath,
 			coreauth.AttributeSourceBackend: coreauth.AuthSourceFile,
 		},
-		ProxyURL:  proxyURL,
 		Metadata:  metadata,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	// Read priority from auth file.
-	if rawPriority, ok := metadata["priority"]; ok {
-		switch v := rawPriority.(type) {
-		case float64:
-			a.Attributes["priority"] = strconv.Itoa(int(v))
-		case string:
-			priority := strings.TrimSpace(v)
-			if _, errAtoi := strconv.Atoi(priority); errAtoi == nil {
-				a.Attributes["priority"] = priority
+	if errWeight := sdkauth.ApplyOAuthFileMetadata(a, metadata, false); errWeight != nil {
+		return nil, false, fmt.Errorf("invalid auth weight in %s: %w", filepath.Base(fullPath), errWeight)
+	}
+	ApplyAuthExcludedModelsMeta(a, perAccountExcluded, resolveSynthesizedFileAuthKind(a))
+	a.BindFileSnapshot(fullPath, data)
+	return []*coreauth.Auth{a}, false, nil
+}
+
+// resolveSynthesizedFileAuthKind resolves the canonical auth_kind for a
+// file-backed credential, defaulting to OAuth when none is detected.
+// Unrecognized non-empty auth_kind attributes (such as setup_token) return
+// empty so ApplyAuthExcludedModelsMeta leaves them intact.
+func resolveSynthesizedFileAuthKind(auth *coreauth.Auth) string {
+	return coreauth.ResolveFileAuthKind(auth)
+}
+
+func fileRelativeAuthID(authDir, fullPath string) string {
+	id := fullPath
+	if trimmedDir := strings.TrimSpace(authDir); trimmedDir != "" {
+		if rel, errRel := filepath.Rel(trimmedDir, fullPath); errRel == nil && rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			id = rel
+		} else {
+			cleanDir := filepath.Clean(trimmedDir)
+			cleanPath := filepath.Clean(fullPath)
+			if !filepath.IsAbs(cleanDir) {
+				if absDir, errAbs := filepath.Abs(cleanDir); errAbs == nil {
+					cleanDir = absDir
+				}
 			}
-		}
-	}
-	if errWeight := coreauth.ApplyAuthWeightMetadata(a, metadata); errWeight != nil {
-		return nil, fmt.Errorf("invalid auth weight in %s: %w", filepath.Base(fullPath), errWeight)
-	}
-	// Read note from auth file.
-	if rawNote, ok := metadata["note"]; ok {
-		if note, isStr := rawNote.(string); isStr {
-			if trimmed := strings.TrimSpace(note); trimmed != "" {
-				a.Attributes["note"] = trimmed
+			if !filepath.IsAbs(cleanPath) {
+				if absPath, errAbs := filepath.Abs(cleanPath); errAbs == nil {
+					cleanPath = absPath
+				}
 			}
-		}
-	}
-	coreauth.ApplyCustomHeadersFromMetadata(a)
-	coreauth.SetOAuthModelAliasesAttribute(a, perAccountModelAliases)
-	ApplyAuthExcludedModelsMeta(a, cfg, perAccountExcluded, "oauth")
-	applyFingerprintProfileAttribute(a, metadata)
-	// For codex auth files, extract plan_type from metadata or JWT id_token.
-	if provider == "codex" {
-		if ptRaw, ok := metadata["plan_type"].(string); ok && strings.TrimSpace(ptRaw) != "" {
-			a.Attributes["plan_type"] = strings.TrimSpace(ptRaw)
-		} else if idTokenRaw, ok := metadata["id_token"].(string); ok && strings.TrimSpace(idTokenRaw) != "" {
-			if claims, errParse := codex.ParseJWTToken(idTokenRaw); errParse == nil && claims != nil {
-				if pt := strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType); pt != "" {
-					a.Attributes["plan_type"] = pt
+			if relAbs, errRelAbs := filepath.Rel(cleanDir, cleanPath); errRelAbs == nil && relAbs != "" && relAbs != "." && relAbs != ".." && !strings.HasPrefix(relAbs, ".."+string(filepath.Separator)) {
+				id = relAbs
+			} else if evalDir, evalPath := evalSynthesizerPathSymlinks(cleanDir), evalSynthesizerPathSymlinks(cleanPath); evalDir != "" && evalPath != "" {
+				if relEval, errRelEval := filepath.Rel(evalDir, evalPath); errRelEval == nil && relEval != "" && relEval != "." && relEval != ".." && !strings.HasPrefix(relEval, ".."+string(filepath.Separator)) {
+					id = relEval
 				}
 			}
 		}
 	}
-	return []*coreauth.Auth{a}, nil
+	if runtime.GOOS == "windows" {
+		id = strings.ToLower(id)
+	}
+	return id
 }
 
-func parsePluginFileAuths(parser PluginAuthParser, req pluginapi.AuthParseRequest) ([]*coreauth.Auth, bool, error) {
+func evalSynthesizerPathSymlinks(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	if real, errEval := filepath.EvalSymlinks(path); errEval == nil && strings.TrimSpace(real) != "" {
+		return filepath.Clean(real)
+	}
+	if parent, errParent := filepath.EvalSymlinks(filepath.Dir(path)); errParent == nil && strings.TrimSpace(parent) != "" {
+		return filepath.Clean(filepath.Join(parent, filepath.Base(path)))
+	}
+	return filepath.Clean(path)
+}
+
+type defaultAuthDirMultiParser interface {
+	ParseAuthsWithDefaultAuthDir(context.Context, pluginapi.AuthParseRequest, string) ([]*coreauth.Auth, bool, error)
+}
+
+func parsePluginFileAuths(parser PluginAuthParser, req pluginapi.AuthParseRequest, defaultAuthDir string) ([]*coreauth.Auth, bool, error) {
 	if parser == nil {
 		return nil, false, nil
+	}
+	if dirParser, ok := parser.(defaultAuthDirMultiParser); ok {
+		return dirParser.ParseAuthsWithDefaultAuthDir(context.Background(), req, defaultAuthDir)
 	}
 	if multiParser, ok := parser.(PluginMultiAuthParser); ok {
 		return multiParser.ParseAuths(context.Background(), req)
@@ -278,68 +328,7 @@ func compactPluginAuths(auths []*coreauth.Auth) []*coreauth.Auth {
 	return out
 }
 
-// extractOAuthModelAliasesFromMetadata reads per-account model aliases from OAuth JSON metadata.
-// "model_aliases" is canonical; "model-aliases" remains a legacy alias.
-func extractOAuthModelAliasesFromMetadata(metadata map[string]any) []config.OAuthModelAlias {
-	if metadata == nil {
-		return nil
-	}
-	raw, ok := metadata["model_aliases"]
-	if !ok {
-		raw, ok = metadata["model-aliases"]
-	}
-	if !ok || raw == nil {
-		return nil
-	}
-	data, errMarshal := json.Marshal(raw)
-	if errMarshal != nil {
-		return nil
-	}
-	var aliases []config.OAuthModelAlias
-	if errUnmarshal := json.Unmarshal(data, &aliases); errUnmarshal != nil {
-		return nil
-	}
-	cfg := config.Config{
-		OAuthModelAlias: map[string][]config.OAuthModelAlias{
-			"auth": aliases,
-		},
-	}
-	cfg.SanitizeOAuthModelAlias()
-	return cfg.OAuthModelAlias["auth"]
-}
-
-// extractExcludedModelsFromMetadata reads per-account excluded models from the OAuth JSON metadata.
-// "excluded_models" is canonical; "excluded-models" remains a legacy alias.
-func extractExcludedModelsFromMetadata(metadata map[string]any) []string {
-	if metadata == nil {
-		return nil
-	}
-	raw, ok := metadata["excluded_models"]
-	if !ok {
-		raw, ok = metadata["excluded-models"]
-	}
-	if !ok || raw == nil {
-		return nil
-	}
-	var stringSlice []string
-	switch v := raw.(type) {
-	case []string:
-		stringSlice = v
-	case []interface{}:
-		stringSlice = make([]string, 0, len(v))
-		for _, item := range v {
-			if s, ok := item.(string); ok {
-				stringSlice = append(stringSlice, s)
-			}
-		}
-	default:
-		return nil
-	}
-	result := make([]string, 0, len(stringSlice))
-	for _, s := range stringSlice {
-		if trimmed := strings.TrimSpace(s); trimmed != "" {
-			result = append(result, trimmed)
-		}
-	}
-	return result
+// ExtractExcludedModelsFromMetadata preserves lenient parsing for existing management callers.
+func ExtractExcludedModelsFromMetadata(metadata map[string]any) ([]string, error) {
+	return sdkauth.ExtractExcludedModelsFromMetadata(metadata)
 }

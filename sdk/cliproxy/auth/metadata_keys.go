@@ -14,8 +14,16 @@ func CanonicalCredentialMetadataKey(key string) string {
 		return "excluded_models"
 	case "fingerprint-profile":
 		return "fingerprint_profile"
+	case "http-to-websockets":
+		return "http_to_websockets"
+	case "using-api":
+		return "using_api"
 	case "model-aliases":
 		return "model_aliases"
+	case "openapi-location":
+		return "openapi_location"
+	case "openapi-models":
+		return "openapi_models"
 	case "proxy-url":
 		return "proxy_url"
 	case "request-retry":
@@ -42,4 +50,25 @@ func NormalizeCredentialMetadata(metadata map[string]any) {
 		}
 		delete(metadata, key)
 	}
+}
+
+// BoolOption looks for a boolean credential option in routing attributes,
+// then metadata. Pass the canonical name first, followed by any legacy aliases.
+func (a *Auth) BoolOption(names ...string) (bool, bool) {
+	if a == nil {
+		return false, false
+	}
+	for _, name := range names {
+		if raw, ok := a.Attributes[name]; ok {
+			if enabled, valid := ParseCredentialBool(raw); valid {
+				return enabled, true
+			}
+		}
+	}
+	for _, name := range names {
+		if enabled, valid := ParseCredentialBool(a.Metadata[name]); valid {
+			return enabled, true
+		}
+	}
+	return false, false
 }

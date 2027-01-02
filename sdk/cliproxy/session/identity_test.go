@@ -4,9 +4,10 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"unsafe"
 
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
-	sdktranslator "github.com/router-for-me/CLIProxyAPI/v7/sdk/translator"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func TestDeriveIDStableAcrossConversationGrowth(t *testing.T) {
@@ -620,4 +621,131 @@ func TestNormalizeToCanonicalUUID(t *testing.T) {
 	if got := NormalizeToCanonicalUUID(derivedUUID); got != "01a07e72-c84d-7fd3-8207-d217b41cc649" {
 		t.Fatalf("NormalizeToCanonicalUUID(%q) = %q, want 01a07e72-c84d-7fd3-8207-d217b41cc649", derivedUUID, got)
 	}
+}
+
+func TestEnrich_DoesNotClonePayloadWhenPopulatingOriginalRequest_Issue6101(t *testing.T) {
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5.4",
+		Payload: []byte(`{"messages":[{"role":"user","content":"test"}]}`),
+	}
+	opts := cliproxyexecutor.Options{}
+
+	_, enrichedOpts := Enrich(req, opts)
+	if len(enrichedOpts.OriginalRequest) == 0 {
+		t.Fatal("expected OriginalRequest to be populated")
+	}
+	if unsafe.SliceData(enrichedOpts.OriginalRequest) != unsafe.SliceData(req.Payload) {
+		t.Fatal("Enrich allocated a new copy of Payload instead of reusing the slice reference for OriginalRequest")
+	}
+
+	// When caller explicitly provides an independent OriginalRequest, Enrich preserves it
+	independentOriginal := []byte(`{"messages":[{"role":"user","content":"original"}]}`)
+	optsWithOriginal := cliproxyexecutor.Options{
+		OriginalRequest: independentOriginal,
+	}
+	_, enrichedOpts2 := Enrich(req, optsWithOriginal)
+	if unsafe.SliceData(enrichedOpts2.OriginalRequest) != unsafe.SliceData(independentOriginal) {
+		t.Fatal("Enrich replaced explicitly provided OriginalRequest")
+	}
+}
+
+func TestDeriveIDGeminiOmittedRoleAndNullFieldFallbacks(t *testing.T) {
+	t.Parallel()
+
+	t.Run("gemini omitted empty and null role default to user", func(t *testing.T) {
+		t.Parallel()
+		explicitUser := []byte(`{"systemInstruction":{"parts":[{"text":"system prompt"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+		wantID := DeriveID(sdktranslator.FormatGemini, explicitUser, "caller-a")
+		if wantID == "" {
+			t.Fatal("DeriveID returned empty for explicit user role")
+		}
+
+		variants := []struct {
+			name    string
+			payload []byte
+		}{
+			{
+				name:    "omitted role",
+				payload: []byte(`{"systemInstruction":{"parts":[{"text":"system prompt"}]},"contents":[{"parts":[{"text":"hello"}]}]}`),
+			},
+			{
+				name:    "empty role",
+				payload: []byte(`{"systemInstruction":{"parts":[{"text":"system prompt"}]},"contents":[{"role":"","parts":[{"text":"hello"}]}]}`),
+			},
+			{
+				name:    "null role",
+				payload: []byte(`{"systemInstruction":{"parts":[{"text":"system prompt"}]},"contents":[{"role":null,"parts":[{"text":"hello"}]}]}`),
+			},
+		}
+		for _, tc := range variants {
+			if got := DeriveID(sdktranslator.FormatGemini, tc.payload, "caller-a"); got != wantID {
+				t.Fatalf("%s: DeriveID() = %q, want %q", tc.name, got, wantID)
+			}
+		}
+
+		nonStringRole := []byte(`{"contents":[{"role":123,"parts":[{"text":"hello"}]}]}`)
+		if got := DeriveID(sdktranslator.FormatGemini, nonStringRole, "caller-a"); got != "" {
+			t.Fatalf("non-string role DeriveID() = %q, want empty", got)
+		}
+	})
+
+	t.Run("firstField ignores explicit nil and falls back to alias keys", func(t *testing.T) {
+		t.Parallel()
+
+		// systemInstruction: null -> system_instruction
+		snakeSys := []byte(`{"system_instruction":{"parts":[{"text":"system prompt"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+		nullCamelSys := []byte(`{"systemInstruction":null,"system_instruction":{"parts":[{"text":"system prompt"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+		if DeriveID(sdktranslator.FormatGemini, nullCamelSys, "caller-a") != DeriveID(sdktranslator.FormatGemini, snakeSys, "caller-a") {
+			t.Fatalf("systemInstruction:null shadowed system_instruction in geminiRoot")
+		}
+
+		// cachedContent: null -> cached_content
+		snakeCache := []byte(`{"cached_content":"cachedContents/abc","contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+		nullCamelCache := []byte(`{"cachedContent":null,"cached_content":"cachedContents/abc","contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+		if DeriveID(sdktranslator.FormatGemini, nullCamelCache, "caller-a") != DeriveID(sdktranslator.FormatGemini, snakeCache, "caller-a") {
+			t.Fatalf("cachedContent:null shadowed cached_content in DeriveID")
+		}
+
+		// inlineData: null -> inline_data and mimeType: null -> mime_type
+		snakeMedia := []byte(`{"contents":[{"role":"user","parts":[{"inline_data":{"mime_type":"image/png","data":"QUJD"}}]}]}`)
+		nullCamelMedia := []byte(`{"contents":[{"role":"user","parts":[{"inlineData":null,"inline_data":{"mimeType":null,"mime_type":"image/png","data":"QUJD"}}]}]}`)
+		if DeriveID(sdktranslator.FormatGemini, nullCamelMedia, "caller-a") != DeriveID(sdktranslator.FormatGemini, snakeMedia, "caller-a") {
+			t.Fatalf("inlineData:null or mimeType:null shadowed snake_case alias in DeriveID")
+		}
+
+		// interactions system_instruction: null -> systemInstruction
+		interBase := []byte(`{"systemInstruction":"system prompt","input":"hello"}`)
+		interNullSnake := []byte(`{"system_instruction":null,"systemInstruction":"system prompt","input":"hello"}`)
+		if DeriveID(sdktranslator.FormatInteractions, interNullSnake, "caller-a") != DeriveID(sdktranslator.FormatInteractions, interBase, "caller-a") {
+			t.Fatalf("system_instruction:null shadowed systemInstruction in interactionsRoot")
+		}
+
+		// parts: null turn skipped cleanly before actual user turn
+		actualOnly := []byte(`{"contents":[{"role":"user","parts":[{"text":"actual"}]}]}`)
+		withNullPartsTurn := []byte(`{"contents":[{"role":"user","parts":null},{"role":"user","parts":[{"text":"actual"}]}]}`)
+		if DeriveID(sdktranslator.FormatGemini, withNullPartsTurn, "caller-a") != DeriveID(sdktranslator.FormatGemini, actualOnly, "caller-a") {
+			t.Fatalf("parts:null turn was not skipped cleanly in geminiRoot")
+		}
+
+		// Null-only media parts in leading user turn must not preempt actual subsequent user input.
+		nullMediaPromptA := []byte(`{"contents":[{"role":"user","parts":[{"inlineData":null}]},{"role":"user","parts":[{"text":"prompt-a"}]}]}`)
+		nullMediaPromptB := []byte(`{"contents":[{"role":"user","parts":[{"inlineData":null}]},{"role":"user","parts":[{"text":"prompt-b"}]}]}`)
+		promptAOnly := []byte(`{"contents":[{"role":"user","parts":[{"text":"prompt-a"}]}]}`)
+		idA := DeriveID(sdktranslator.FormatGemini, nullMediaPromptA, "caller-a")
+		idB := DeriveID(sdktranslator.FormatGemini, nullMediaPromptB, "caller-a")
+		wantA := DeriveID(sdktranslator.FormatGemini, promptAOnly, "caller-a")
+		if idA != wantA {
+			t.Fatalf("null-only inlineData turn preempted real user turn: got %q, want %q", idA, wantA)
+		}
+		if idA == idB {
+			t.Fatalf("distinct prompts after null-only inlineData turn collided on %q", idA)
+		}
+
+		for _, nullPart := range []string{`{"inline_data":null}`, `{"fileData":null}`, `{"file_data":null}`, `{"image_url":null}`, `{"source":null}`} {
+			payload := []byte(`{"contents":[{"role":"user","parts":[` + nullPart + `]},{"role":"user","parts":[{"text":"prompt-a"}]}]}`)
+			if got := DeriveID(sdktranslator.FormatGemini, payload, "caller-a"); got != wantA {
+				t.Fatalf("null-only media part %s preempted real user turn: got %q, want %q", nullPart, got, wantA)
+			}
+		}
+	})
 }

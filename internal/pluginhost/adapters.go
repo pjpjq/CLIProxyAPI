@@ -5,11 +5,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
-	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
-	sdktranslator "github.com/router-for-me/CLIProxyAPI/v7/sdk/translator"
-	_ "github.com/router-for-me/CLIProxyAPI/v7/sdk/translator/builtin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	modelmetadata "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator/builtin"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -26,11 +27,13 @@ type modelProviderRegistry interface {
 }
 
 type pluginModelRegistration struct {
-	pluginID    string
-	provider    string
-	priority    int
-	models      []*registry.ModelInfo
-	hasExecutor bool
+	pluginID           string
+	provider           string
+	priority           int
+	models             []*registry.ModelInfo
+	hasExecutor        bool
+	allowsStaticClient bool
+	hasModelProvider   bool
 }
 
 func normalizedExecutorModelScope(caps pluginapi.Capabilities) pluginapi.ExecutorModelScope {
@@ -41,6 +44,9 @@ func normalizedExecutorModelScope(caps pluginapi.Capabilities) pluginapi.Executo
 	case pluginapi.ExecutorModelScopeStatic, pluginapi.ExecutorModelScopeOAuth, pluginapi.ExecutorModelScopeBoth:
 		return caps.ExecutorModelScope
 	default:
+		if hasAuthProviderCap(caps) {
+			return pluginapi.ExecutorModelScopeOAuth
+		}
 		return pluginapi.ExecutorModelScopeBoth
 	}
 }
@@ -50,6 +56,9 @@ func executorScopeAllowsStaticModels(caps pluginapi.Capabilities) bool {
 		return true
 	}
 	scope := normalizedExecutorModelScope(caps)
+	if hasAuthProviderCap(caps) {
+		return scope == pluginapi.ExecutorModelScopeStatic
+	}
 	return scope == pluginapi.ExecutorModelScopeStatic || scope == pluginapi.ExecutorModelScopeBoth
 }
 
@@ -117,83 +126,6 @@ type AuthModelResult struct {
 	Err      error
 }
 
-func pluginModelInfoToRegistryModelInfo(model pluginapi.ModelInfo) *registry.ModelInfo {
-	return &registry.ModelInfo{
-		ID:                         model.ID,
-		Object:                     model.Object,
-		Created:                    model.Created,
-		OwnedBy:                    model.OwnedBy,
-		Type:                       model.Type,
-		DisplayName:                model.DisplayName,
-		Name:                       model.Name,
-		Version:                    model.Version,
-		Description:                model.Description,
-		InputTokenLimit:            int(model.InputTokenLimit),
-		OutputTokenLimit:           int(model.OutputTokenLimit),
-		SupportedGenerationMethods: cloneStringSlice(model.SupportedGenerationMethods),
-		ContextLength:              int(model.ContextLength),
-		MaxCompletionTokens:        int(model.MaxCompletionTokens),
-		SupportedParameters:        cloneStringSlice(model.SupportedParameters),
-		SupportedInputModalities:   cloneStringSlice(model.SupportedInputModalities),
-		SupportedOutputModalities:  cloneStringSlice(model.SupportedOutputModalities),
-		Thinking:                   pluginThinkingSupportToRegistryThinkingSupport(model.Thinking),
-		UserDefined:                model.UserDefined,
-	}
-}
-
-func pluginThinkingSupportToRegistryThinkingSupport(thinking *pluginapi.ThinkingSupport) *registry.ThinkingSupport {
-	if thinking == nil {
-		return nil
-	}
-	return &registry.ThinkingSupport{
-		Min:            thinking.Min,
-		Max:            thinking.Max,
-		ZeroAllowed:    thinking.ZeroAllowed,
-		DynamicAllowed: thinking.DynamicAllowed,
-		Levels:         cloneStringSlice(thinking.Levels),
-	}
-}
-
-func registryModelInfoToPluginModelInfo(model *registry.ModelInfo) pluginapi.ModelInfo {
-	if model == nil {
-		return pluginapi.ModelInfo{}
-	}
-	return pluginapi.ModelInfo{
-		ID:                         model.ID,
-		Object:                     model.Object,
-		Created:                    model.Created,
-		OwnedBy:                    model.OwnedBy,
-		Type:                       model.Type,
-		DisplayName:                model.DisplayName,
-		Name:                       model.Name,
-		Version:                    model.Version,
-		Description:                model.Description,
-		InputTokenLimit:            int64(model.InputTokenLimit),
-		OutputTokenLimit:           int64(model.OutputTokenLimit),
-		SupportedGenerationMethods: cloneStringSlice(model.SupportedGenerationMethods),
-		ContextLength:              int64(model.ContextLength),
-		MaxCompletionTokens:        int64(model.MaxCompletionTokens),
-		SupportedParameters:        cloneStringSlice(model.SupportedParameters),
-		SupportedInputModalities:   cloneStringSlice(model.SupportedInputModalities),
-		SupportedOutputModalities:  cloneStringSlice(model.SupportedOutputModalities),
-		Thinking:                   registryThinkingSupportToPluginThinkingSupport(model.Thinking),
-		UserDefined:                model.UserDefined,
-	}
-}
-
-func registryThinkingSupportToPluginThinkingSupport(thinking *registry.ThinkingSupport) *pluginapi.ThinkingSupport {
-	if thinking == nil {
-		return nil
-	}
-	return &pluginapi.ThinkingSupport{
-		Min:            thinking.Min,
-		Max:            thinking.Max,
-		ZeroAllowed:    thinking.ZeroAllowed,
-		DynamicAllowed: thinking.DynamicAllowed,
-		Levels:         cloneStringSlice(thinking.Levels),
-	}
-}
-
 func cloneStringSlice(in []string) []string {
 	if len(in) == 0 {
 		return nil
@@ -225,6 +157,56 @@ func cloneRegistryModels(in []*registry.ModelInfo) []*registry.ModelInfo {
 	return out
 }
 
+func normalizeModelRegistrationResponse(resp pluginapi.ModelRegistrationResponse) []pluginapi.ProviderModels {
+	if len(resp.Registrations) > 0 {
+		return resp.Registrations
+	}
+	return []pluginapi.ProviderModels{{
+		Provider: resp.Provider,
+		Models:   resp.Models,
+	}}
+}
+
+// StaticExecutorModels reads the registered models from the selected plugin.
+func (h *Host) StaticExecutorModels(ctx context.Context, id, version string) ([]pluginapi.ModelInfo, error) {
+	for _, record := range h.activeRecords() {
+		if record.id != id || record.version != version || h.isPluginFused(record.id) {
+			continue
+		}
+		caps := record.plugin.Capabilities
+		if caps.Executor == nil || !executorScopeAllowsStaticModels(caps) {
+			return nil, fmt.Errorf("plugin %q has no static executor", id)
+		}
+		var response pluginapi.ModelRegistrationResponse
+		switch {
+		case caps.ModelProvider != nil:
+			result, errModels := h.callModelProviderStaticModels(ctx, record, caps.ModelProvider)
+			if errModels != nil {
+				return nil, errModels
+			}
+			response = pluginapi.ModelRegistrationResponse{
+				Provider: result.Provider, Models: result.Models, Registrations: result.Registrations,
+			}
+		case caps.ModelRegistrar != nil:
+			var errModels error
+			response, errModels = h.callModelRegistrar(ctx, record, caps.ModelRegistrar)
+			if errModels != nil {
+				return nil, errModels
+			}
+		default:
+			return nil, fmt.Errorf("plugin %q has no static model catalog", id)
+		}
+		var models []pluginapi.ModelInfo
+		for _, entry := range normalizeModelRegistrationResponse(response) {
+			models = append(models, entry.Models...)
+		}
+		return models, nil
+	}
+	return nil, fmt.Errorf("plugin %q version %q is unavailable", id, version)
+}
+
+// RegisterModels collects static catalogs for executor and per-auth registration.
+// Catalog-only plugins must not advertise availability independently of credentials.
 func (h *Host) RegisterModels(ctx context.Context, modelRegistry modelRegistry) {
 	if h == nil || modelRegistry == nil {
 		return
@@ -232,76 +214,117 @@ func (h *Host) RegisterModels(ctx context.Context, modelRegistry modelRegistry) 
 
 	snap := h.Snapshot()
 	records := h.activeRecordsFromSnapshot(snap)
-	registrations := make([]modelClientRegistration, 0)
-	nextClients := make(map[string]struct{})
 	nextProviders := make(map[string]string)
+	nextProviderSets := make(map[string][]string)
 	nextModelRegistrations := make(map[string]pluginModelRegistration)
+	nextPluginModelRegistrations := make(map[string][]pluginModelRegistration)
 	for _, record := range records {
-		modelProvider := record.plugin.Capabilities.ModelProvider
-		registrar := record.plugin.Capabilities.ModelRegistrar
-		if modelProvider == nil && registrar == nil {
-			continue
-		}
-		if !executorScopeAllowsStaticModels(record.plugin.Capabilities) {
-			continue
-		}
-		var resp pluginapi.ModelRegistrationResponse
-		var errRegisterModels error
-		if modelProvider != nil {
-			modelResp, errStaticModels := h.callModelProviderStaticModels(ctx, record, modelProvider)
-			errRegisterModels = errStaticModels
-			resp = pluginapi.ModelRegistrationResponse{
-				Provider: modelResp.Provider,
-				Models:   modelResp.Models,
-			}
-		} else {
-			resp, errRegisterModels = h.callModelRegistrar(ctx, record, registrar)
-		}
+		regsForPlugin, providersForPlugin, errRegisterModels := h.collectPluginStaticModelRegistrations(ctx, record)
 		if errRegisterModels != nil {
 			log.Warnf("pluginhost: model registrar %s failed: %v", record.id, errRegisterModels)
 			continue
 		}
-
-		provider := strings.ToLower(strings.TrimSpace(resp.Provider))
-		if provider == "" || len(resp.Models) == 0 {
+		if len(regsForPlugin) == 0 {
 			continue
 		}
 
-		models := make([]*registry.ModelInfo, 0, len(resp.Models))
-		for _, item := range resp.Models {
-			model := pluginModelInfoToRegistryModelInfo(item)
-			if model == nil || strings.TrimSpace(model.ID) == "" {
-				continue
-			}
-			model.ID = strings.TrimSpace(model.ID)
-			models = append(models, model)
-		}
-		if len(models) == 0 {
-			continue
-		}
+		nextModelRegistrations[record.id] = regsForPlugin[0]
+		nextPluginModelRegistrations[record.id] = regsForPlugin
+		nextProviders[record.id] = providersForPlugin[0]
+		nextProviderSets[record.id] = providersForPlugin
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.Snapshot() != snap {
+		return
+	}
+	h.modelProviders = nextProviders
+	h.modelProviderSets = nextProviderSets
+	h.modelRegistrations = nextModelRegistrations
+	h.pluginModelRegistrations = nextPluginModelRegistrations
+}
 
-		nextModelRegistrations[record.id] = pluginModelRegistration{
-			pluginID:    record.id,
-			provider:    provider,
-			priority:    record.priority,
-			models:      cloneRegistryModels(models),
-			hasExecutor: record.plugin.Capabilities.Executor != nil,
-		}
-		nextProviders[record.id] = provider
-		if record.plugin.Capabilities.Executor == nil {
-			clientID := "plugin:" + record.id + ":" + provider
-			registrations = append(registrations, modelClientRegistration{
-				clientID: clientID,
-				provider: provider,
-				models:   models,
-			})
-			nextClients[clientID] = struct{}{}
+// HasAuthModelProvider reports whether an active plugin declares per-auth model
+// discovery for provider. It does not fetch models or refresh credentials.
+func (h *Host) HasAuthModelProvider(provider string) bool {
+	if h == nil {
+		return false
+	}
+	provider = normalizeProviderID(provider)
+	if provider == "" {
+		return false
+	}
+	for _, record := range h.activeRecords() {
+		if h.authModelProviderMatches(record, provider) {
+			return true
 		}
 	}
-	h.commitModelClients(snap, modelRegistry, registrations, nextClients, nextProviders, nextModelRegistrations)
+	return false
+}
+
+func (h *Host) authModelProviderMatches(record capabilityRecord, provider string) bool {
+	caps := record.plugin.Capabilities
+	if caps.ModelProvider == nil || h.isPluginFused(record.id) || !executorScopeAllowsOAuthModels(caps) {
+		return false
+	}
+	if hasRecordAuthProvider(record) {
+		identifiers, ok := h.callRecordAuthProviderIdentifiers(record)
+		if !ok {
+			return false
+		}
+		for _, identifier := range identifiers {
+			if normalizeProviderID(identifier) == provider {
+				return true
+			}
+		}
+		for _, prov := range recordAuthProviders(record) {
+			credIDs, okCredIDs := h.callAuthProviderCredentialProviders(record.id, prov)
+			if !okCredIDs {
+				return false
+			}
+			for _, credID := range credIDs {
+				if normalizeProviderID(credID) == provider {
+					return true
+				}
+			}
+		}
+	}
+	candidates := h.modelProvidersForPlugin(record.id)
+	if len(candidates) > 0 {
+		for _, candidate := range candidates {
+			if normalizeProviderID(candidate) == provider {
+				return true
+			}
+		}
+		if caps.Executor != nil {
+			if candidate, okExec := h.executorProvider(record, caps.Executor); okExec && candidate == provider {
+				return true
+			}
+		}
+		return false
+	}
+	if caps.Executor != nil {
+		candidate, _ := h.executorProvider(record, caps.Executor)
+		return candidate == provider
+	}
+	return false
 }
 
 func (h *Host) ModelsForAuth(ctx context.Context, auth *coreauth.Auth) AuthModelResult {
+	return h.modelsForAuth(ctx, "", auth)
+}
+
+// ModelsForAuthForPlugin discovers per-auth models strictly from pluginID when
+// pluginID is the highest-priority active model provider for auth.Provider.
+func (h *Host) ModelsForAuthForPlugin(ctx context.Context, pluginID string, auth *coreauth.Auth) AuthModelResult {
+	pluginID = strings.TrimSpace(pluginID)
+	if pluginID == "" {
+		return AuthModelResult{}
+	}
+	return h.modelsForAuth(ctx, pluginID, auth)
+}
+
+func (h *Host) modelsForAuth(ctx context.Context, onlyPluginID string, auth *coreauth.Auth) AuthModelResult {
 	if h == nil || auth == nil {
 		return AuthModelResult{}
 	}
@@ -310,35 +333,13 @@ func (h *Host) ModelsForAuth(ctx context.Context, auth *coreauth.Auth) AuthModel
 		return AuthModelResult{}
 	}
 	for _, record := range h.activeRecords() {
-		modelProvider := record.plugin.Capabilities.ModelProvider
-		if modelProvider == nil || h.isPluginFused(record.id) {
+		if !h.authModelProviderMatches(record, providerKey) {
 			continue
 		}
-		if !executorScopeAllowsOAuthModels(record.plugin.Capabilities) {
-			continue
+		if onlyPluginID != "" && record.id != onlyPluginID {
+			return AuthModelResult{}
 		}
-		authProvider := record.plugin.Capabilities.AuthProvider
-		if authProvider != nil {
-			identifier, okIdentifier := h.callAuthProviderIdentifier(record.id, authProvider)
-			if !okIdentifier || normalizeProviderID(identifier) != providerKey {
-				continue
-			}
-		} else {
-			recordProvider := normalizeProviderID(h.modelProvider(record.id))
-			if recordProvider == "" {
-				executor := record.plugin.Capabilities.Executor
-				if executor != nil {
-					candidate, okCandidate := h.executorProvider(record, executor)
-					if okCandidate {
-						recordProvider = candidate
-					}
-				}
-			}
-			if recordProvider != providerKey {
-				continue
-			}
-		}
-		resp, errModels := h.callModelsForAuth(ctx, record, modelProvider, auth)
+		resp, errModels := h.callModelsForAuth(ctx, record, record.plugin.Capabilities.ModelProvider, auth)
 		if errModels != nil {
 			log.Warnf("pluginhost: models for auth %s failed: %v", auth.ID, errModels)
 			return AuthModelResult{Handled: true, Err: errModels}
@@ -352,7 +353,7 @@ func (h *Host) ModelsForAuth(ctx context.Context, auth *coreauth.Auth) AuthModel
 		}
 		models := make([]*registry.ModelInfo, 0, len(resp.Models))
 		for _, item := range resp.Models {
-			model := pluginModelInfoToRegistryModelInfo(item)
+			model := modelmetadata.FromPluginModel(item)
 			if model != nil {
 				model.ID = strings.TrimSpace(model.ID)
 			}
@@ -441,6 +442,7 @@ func authDataWithDefaults(data pluginapi.AuthData, auth *coreauth.Auth) pluginap
 }
 
 type modelClientRegistration struct {
+	pluginID string
 	clientID string
 	provider string
 	models   []*registry.ModelInfo
@@ -457,7 +459,10 @@ func (h *Host) callModelRegistrar(ctx context.Context, record capabilityRecord, 
 			err = fmt.Errorf("model registrar panic: %v", recovered)
 		}
 	}()
-	return registrar.RegisterModels(ctx, pluginapi.ModelRegistrationRequest{Plugin: record.meta})
+	return registrar.RegisterModels(ctx, pluginapi.ModelRegistrationRequest{
+		Plugin:              record.meta,
+		MultiProviderModels: true,
+	})
 }
 
 func (h *Host) callModelProviderStaticModels(ctx context.Context, record capabilityRecord, provider pluginapi.ModelProvider) (resp pluginapi.ModelResponse, err error) {
@@ -472,8 +477,9 @@ func (h *Host) callModelProviderStaticModels(ctx context.Context, record capabil
 		}
 	}()
 	return provider.StaticModels(ctx, pluginapi.StaticModelRequest{
-		Plugin: record.meta,
-		Host:   h.hostConfigSummary(),
+		Plugin:              record.meta,
+		Host:                h.hostConfigSummary(),
+		MultiProviderModels: true,
 	})
 }
 
@@ -494,7 +500,7 @@ func (h *Host) callModelsForAuth(ctx context.Context, record capabilityRecord, p
 		AuthProvider: auth.Provider,
 		StorageJSON:  storageJSONFromAuth(auth),
 		Metadata:     cloneAnyMap(auth.Metadata),
-		Attributes:   cloneStringMap(auth.Attributes),
+		Attributes:   authAttributes(auth),
 		Host:         h.hostConfigSummary(),
 		HTTPClient:   h.newHTTPClient(auth),
 	})

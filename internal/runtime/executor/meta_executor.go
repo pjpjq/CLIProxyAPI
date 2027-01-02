@@ -4,17 +4,17 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
 	"time"
 
-	metaauth "github.com/router-for-me/CLIProxyAPI/v7/internal/auth/meta"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
-	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
+	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
-	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -22,9 +22,29 @@ var (
 	_ cliproxyauth.RequestAuthPreparer = (*MetaExecutor)(nil)
 )
 
-var metaRefreshGroup singleflight.Group
+// Captured from Muse Code 1.4.14-R7309.1 (build dec7d7497fecdad135ec5835a8161dbc92e55b58)
+// on linux-x86_64. Header parity alone does not satisfy subscription-key
+// attestation for tool-bearing requests; see helps.EnsureMetaMuseToolNamespace.
+const (
+	metaClientVersion = "1.4.14"
+	metaClientBuild   = "dec7d7497fecdad135ec5835a8161dbc92e55b58"
+	metaClientSurface = "tbh:exec"
+)
 
-const metaUserAgent = "muse-build/1.3.0 (interactive; macos-aarch64; build ac7280f2aca67769d1455a8847bb502b617d50f6)"
+func metaUserAgent() string {
+	goos := runtime.GOOS
+	if goos == "darwin" {
+		goos = "macos"
+	}
+	arch := runtime.GOARCH
+	switch arch {
+	case "amd64":
+		arch = "x86_64"
+	case "arm64":
+		arch = "aarch64"
+	}
+	return fmt.Sprintf("muse-build/%s (non-interactive; %s-%s; build %s)", metaClientVersion, goos, arch, metaClientBuild)
+}
 
 // MetaExecutor implements the cliproxyauth.ProviderExecutor for Meta Muse models (api.meta.ai).
 type MetaExecutor struct {
@@ -52,8 +72,7 @@ func (e *MetaExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth
 	} else {
 		req.Header.Del("Authorization")
 	}
-	req.Header.Set("User-Agent", metaUserAgent)
-	req.Header.Set("X-Client-Id:", "tbh:tui")
+	applyMetaClientIdentity(req)
 
 	var attrs map[string]string
 	if auth != nil {
@@ -79,8 +98,13 @@ func (e *MetaExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth,
 	if err := e.PrepareRequest(httpReq, enriched); err != nil {
 		return nil, err
 	}
-	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, enriched, 0)
-	return httpClient.Do(httpReq)
+	_, token := metaCreds(enriched)
+	httpClient := helps.NewMetaHTTPClient(ctx, e.cfg, enriched, token, helps.MetaTransportLaneRelay, 0)
+	resp, errDo := httpClient.Do(httpReq)
+	if errDo == nil && resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		helps.CloseMetaAuthIdleTransports(enriched, token)
+	}
+	return resp, errDo
 }
 
 // Refresh mints an API key from a DCA token if needed.
@@ -104,76 +128,12 @@ func (e *MetaExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*c
 		}
 	}
 
-	mintRes, err, _ := metaRefreshGroup.Do(dcaToken, func() (any, error) {
-		authSvc := metaauth.NewMetaAuthWithProxyURL(e.cfg, auth.ProxyURL)
-		return authSvc.MintAPIKey(ctx, dcaToken)
-	})
-	if err != nil {
-		return nil, fmt.Errorf("meta executor: mint API key failed: %w", err)
-	}
-
-	minted, ok := mintRes.(*metaauth.MintedKeyResponse)
-	if !ok || minted == nil || minted.APIKey == "" {
-		return nil, fmt.Errorf("meta executor: mint API key returned empty key")
-	}
-
-	baseURL, _ := metaCreds(auth)
-	if mintedURL := strings.TrimSpace(minted.BaseURL); mintedURL != "" {
-		baseURL = mintedURL
-	}
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	auth.Metadata["base_url"] = baseURL
-	auth.Metadata["api_key"] = minted.APIKey
-	auth.Metadata["access_token"] = minted.APIKey
-	auth.Metadata["dca_token"] = dcaToken
-	delete(auth.Metadata, "expired")
-	if minted.UserEmail != "" {
-		auth.Metadata["email"] = minted.UserEmail
-	}
-	if minted.UserFullName != "" {
-		auth.Metadata["name"] = minted.UserFullName
-	}
-	auth.Metadata["type"] = "meta"
-	nowStr := time.Now().Format(time.RFC3339)
-	auth.Metadata["last_refresh"] = nowStr
-
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	auth.Attributes["base_url"] = baseURL
-	auth.Attributes["api_key"] = minted.APIKey
-	auth.Attributes["access_token"] = minted.APIKey
-
-	// Auth.Clone does not clone Storage. Keep the candidate isolated from live
-	// login storage; file-loaded records already persist through Metadata.
-	if existing, ok := auth.Storage.(*metaauth.MetaTokenStorage); ok && existing != nil {
-		storage := *existing
-		storage.APIKey = minted.APIKey
-		storage.AccessToken = minted.APIKey
-		storage.DCAToken = dcaToken
-		storage.Expired = ""
-		storage.BaseURL = baseURL
-		storage.LastRefresh = nowStr
-		storage.Metadata = auth.Metadata
-		if minted.UserEmail != "" {
-			storage.Email = minted.UserEmail
-		}
-		if minted.UserFullName != "" {
-			storage.Name = minted.UserFullName
-		}
-		auth.Storage = &storage
-	}
-	// Only the manager may accept and persist the candidate.
-	auth.LastRefreshedAt = time.Now()
-
-	return auth, nil
+	return sdkauth.RefreshMeta(ctx, e.cfg, auth, dcaToken, nil)
 }
 
 // ShouldPrepareRequestAuth reports true when a Meta auth has a DCA token but no usable API key.
 func (e *MetaExecutor) ShouldPrepareRequestAuth(auth *cliproxyauth.Auth) bool {
-	if auth == nil || cliproxyauth.IsConfigAPIKeyAuth(auth) {
+	if auth == nil || cliproxyauth.IsConfigAPIKeyAuth(auth) || cliproxyauth.IsExplicitAPIKeyAuth(auth) {
 		return false
 	}
 	_, token := metaCreds(auth)
@@ -216,6 +176,12 @@ func (e *MetaExecutor) ensureAuth(ctx context.Context, auth *cliproxyauth.Auth) 
 				msg:  "meta executor: meta-api-key requires a valid API key (DCA tokens require OAuth storage)",
 			}
 		}
+		if cliproxyauth.IsExplicitAPIKeyAuth(auth) {
+			return nil, statusErr{
+				code: http.StatusUnauthorized,
+				msg:  "meta executor: api-key credential requires a valid API key (DCA tokens require OAuth storage)",
+			}
+		}
 		return nil, statusErr{
 			code: http.StatusUnauthorized,
 			msg:  "meta executor: missing API key or access token",
@@ -245,96 +211,20 @@ func (e *MetaExecutor) enrichAuth(auth *cliproxyauth.Auth) *cliproxyauth.Auth {
 		cloned.Attributes["api_key"] = token
 	}
 	if _, hasHeader := cloned.Attributes["header:User-Agent"]; !hasHeader {
-		cloned.Attributes["header:User-Agent"] = metaUserAgent
+		cloned.Attributes["header:User-Agent"] = metaUserAgent()
 	}
 	return cloned
 }
 
-func extractDCAToken(a *cliproxyauth.Auth) string {
-	if a == nil || cliproxyauth.IsConfigAPIKeyAuth(a) {
-		return ""
-	}
-	if a.Attributes != nil {
-		if d := strings.TrimSpace(a.Attributes["dca_token"]); d != "" {
-			return d
-		}
-		if t := strings.TrimSpace(a.Attributes["access_token"]); strings.HasPrefix(t, "dca:") {
-			return t
-		}
-	}
-	if a.Metadata != nil {
-		if d, ok := a.Metadata["dca_token"].(string); ok && strings.TrimSpace(d) != "" {
-			return strings.TrimSpace(d)
-		}
-		if t, ok := a.Metadata["access_token"].(string); ok && strings.HasPrefix(strings.TrimSpace(t), "dca:") {
-			return strings.TrimSpace(t)
-		}
-	}
-	if a.Storage != nil {
-		if ms, ok := a.Storage.(*metaauth.MetaTokenStorage); ok && ms != nil {
-			if ms.DCAToken != "" {
-				return ms.DCAToken
-			}
-			if strings.HasPrefix(ms.AccessToken, "dca:") {
-				return ms.AccessToken
-			}
-		}
-	}
-	return ""
-}
+func extractDCAToken(a *cliproxyauth.Auth) string { return sdkauth.MetaDCAToken(a) }
 
-func metaCreds(a *cliproxyauth.Auth) (baseURL, token string) {
-	baseURL = metaauth.DefaultAPIBaseURL
-	if a == nil {
-		return baseURL, ""
-	}
-
-	if a.Attributes != nil {
-		if b := strings.TrimSpace(a.Attributes["base_url"]); b != "" {
-			baseURL = b
-		}
-		if k := strings.TrimSpace(a.Attributes["api_key"]); k != "" && !strings.HasPrefix(k, "dca:") {
-			token = k
-		} else if t := strings.TrimSpace(a.Attributes["access_token"]); t != "" && !strings.HasPrefix(t, "dca:") {
-			token = t
-		}
-	}
-	if a.Metadata != nil {
-		if baseURL == metaauth.DefaultAPIBaseURL {
-			if b, ok := a.Metadata["base_url"].(string); ok && strings.TrimSpace(b) != "" {
-				baseURL = strings.TrimSpace(b)
-			} else if b, ok := a.Metadata["api_base_url"].(string); ok && strings.TrimSpace(b) != "" {
-				baseURL = strings.TrimSpace(b)
-			}
-		}
-		if token == "" {
-			if k, ok := a.Metadata["api_key"].(string); ok && strings.TrimSpace(k) != "" && !strings.HasPrefix(strings.TrimSpace(k), "dca:") {
-				token = strings.TrimSpace(k)
-			} else if t, ok := a.Metadata["access_token"].(string); ok && strings.TrimSpace(t) != "" && !strings.HasPrefix(strings.TrimSpace(t), "dca:") {
-				token = strings.TrimSpace(t)
-			}
-		}
-	}
-	if token == "" && a.Storage != nil {
-		if ms, ok := a.Storage.(*metaauth.MetaTokenStorage); ok && ms != nil {
-			if ms.APIKey != "" {
-				token = ms.APIKey
-			} else if ms.AccessToken != "" && !strings.HasPrefix(ms.AccessToken, "dca:") {
-				token = ms.AccessToken
-			}
-			if ms.BaseURL != "" && baseURL == metaauth.DefaultAPIBaseURL {
-				baseURL = ms.BaseURL
-			}
-		}
-	}
-	return baseURL, token
-}
+func metaCreds(a *cliproxyauth.Auth) (baseURL, token string) { return sdkauth.MetaCredentials(a) }
 
 func parseMetaRetryAfter(statusCode int, errorBody []byte, now time.Time) *time.Duration {
-	if statusCode != http.StatusTooManyRequests || len(errorBody) == 0 {
+	if (statusCode != http.StatusTooManyRequests && statusCode != http.StatusNotFound) || len(errorBody) == 0 {
 		return nil
 	}
-	if resetsAt := gjson.GetBytes(errorBody, "error.resets_at").Int(); resetsAt > 0 {
+	if resetsAt := ojson.GetBytesNoCopy(errorBody, "error.resets_at").Int(); resetsAt > 0 {
 		resetAtTime := time.Unix(resetsAt, 0)
 		if resetAtTime.After(now) {
 			retryAfter := resetAtTime.Sub(now)
@@ -361,13 +251,16 @@ func isMetaSubscriptionQuota(statusCode int, body []byte) bool {
 	if statusCode != http.StatusTooManyRequests || len(body) == 0 {
 		return false
 	}
-	msg := strings.ToLower(gjson.GetBytes(body, "error.message").String())
-	code := strings.ToLower(gjson.GetBytes(body, "error.code").String())
+	msg := strings.ToLower(ojson.GetBytesNoCopy(body, "error.message").String())
+	code := strings.ToLower(ojson.GetBytesNoCopy(body, "error.code").String())
 	if strings.Contains(msg, "subscription quota") || strings.Contains(msg, "quota exhausted") {
 		return true
 	}
-	if (code == "rate_limit_exceeded" || strings.Contains(code, "quota")) && gjson.GetBytes(body, "error.resets_at").Exists() {
+	if (code == "rate_limit_exceeded" || strings.Contains(code, "quota")) && ojson.GetBytesNoCopy(body, "error.resets_at").Exists() {
 		return true
 	}
 	return false
 }
+
+// SupportsApplyPatch reports the actual executor contract, independent of its provider name.
+func (e *MetaExecutor) SupportsApplyPatch() bool { return e != nil }

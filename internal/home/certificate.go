@@ -9,10 +9,9 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -22,10 +21,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
-const homeCertificateRequestTimeout = 30 * time.Second
+const (
+	homeCertificateRequestTimeout = 30 * time.Second
+	maxHomeCertificateRESPBulkLen = 1 << 20  // 1 MiB
+	maxHomeCertificateRESPLineLen = 64 << 10 // 64 KiB
+)
 
 type homeJWTClaims struct {
 	CertificateID    string `json:"certificate_id"`
@@ -306,7 +311,10 @@ func requestClientCertificate(ctx context.Context, claims homeJWTClaims, csrPEM 
 	dialCtx, cancel := context.WithTimeout(ctx, homeCertificateRequestTimeout)
 	defer cancel()
 	addr := net.JoinHostPort(strings.TrimSpace(claims.IP), strconv.Itoa(claims.Port))
-	conn, errDial := (&net.Dialer{}).DialContext(dialCtx, "tcp", addr)
+	// Enrollment may consume a one-time secret. Never replay a sent request.
+	conn, errDial := retryBootstrap(dialCtx, "certificate dial", func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	})
 	if errDial != nil {
 		return response, errDial
 	}
@@ -354,7 +362,7 @@ func readRESPBulk(reader *bufio.Reader) ([]byte, error) {
 	}
 	switch prefix {
 	case '$':
-		line, errLine := reader.ReadString('\n')
+		line, errLine := readHomeCertificateRESPLine(reader)
 		if errLine != nil {
 			return nil, errLine
 		}
@@ -362,22 +370,61 @@ func readRESPBulk(reader *bufio.Reader) ([]byte, error) {
 		if errSize != nil {
 			return nil, errSize
 		}
+		if size < -1 {
+			return nil, fmt.Errorf("home certificate response has invalid bulk length")
+		}
 		if size < 0 {
 			return nil, fmt.Errorf("home certificate request returned nil")
+		}
+		if size > maxHomeCertificateRESPBulkLen {
+			return nil, fmt.Errorf("home certificate response is too large")
 		}
 		payload := make([]byte, size+2)
 		if _, errFull := io.ReadFull(reader, payload); errFull != nil {
 			return nil, errFull
 		}
+		if payload[size] != '\r' || payload[size+1] != '\n' {
+			return nil, fmt.Errorf("home certificate response has invalid terminator")
+		}
 		return payload[:size], nil
 	case '-':
-		line, errLine := reader.ReadString('\n')
+		line, errLine := readHomeCertificateRESPLine(reader)
 		if errLine != nil {
 			return nil, errLine
 		}
 		return nil, fmt.Errorf("%s", strings.TrimSpace(line))
 	default:
 		return nil, fmt.Errorf("home certificate request returned unsupported resp prefix %q", prefix)
+	}
+}
+
+func readHomeCertificateRESPLine(reader *bufio.Reader) (string, error) {
+	var buf []byte
+	for {
+		fragment, errRead := reader.ReadSlice('\n')
+		if len(buf)+len(fragment) > maxHomeCertificateRESPLineLen+2 {
+			return "", fmt.Errorf("home certificate response line is too long")
+		}
+		if errRead == nil {
+			var line string
+			if len(buf) == 0 {
+				line = string(fragment)
+			} else {
+				buf = append(buf, fragment...)
+				line = string(buf)
+			}
+			line = strings.TrimSuffix(line, "\n")
+			line = strings.TrimSuffix(line, "\r")
+			if len(line) > maxHomeCertificateRESPLineLen {
+				return "", fmt.Errorf("home certificate response line is too long")
+			}
+			return line, nil
+		}
+		if errors.Is(errRead, bufio.ErrBufferFull) {
+			buf = append(buf, fragment...)
+			continue
+		}
+		return "", errRead
 	}
 }
 

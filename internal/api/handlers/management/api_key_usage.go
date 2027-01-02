@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 type apiKeyUsageEntry struct {
@@ -38,6 +38,24 @@ func mergeRecentRequestBuckets(dst, src []coreauth.RecentRequestBucket) []coreau
 		dst[i].Failed += src[i].Failed
 	}
 	return dst
+}
+
+func isFileBackedUsageAuth(auth *coreauth.Auth) bool {
+	if auth == nil {
+		return false
+	}
+	if auth.AuthSourceKind() == coreauth.AuthSourceFile {
+		return true
+	}
+	if auth.Attributes != nil {
+		if strings.EqualFold(strings.TrimSpace(auth.Attributes[coreauth.AttributeSourceBackend]), coreauth.AuthSourceFile) {
+			return true
+		}
+		if strings.TrimSpace(auth.Attributes[coreauth.AttributePath]) != "" && !coreauth.IsConfigAPIKeyAuth(auth) {
+			return true
+		}
+	}
+	return false
 }
 
 func apiKeyUsageProviderKey(auth *coreauth.Auth) string {
@@ -72,7 +90,7 @@ func (h *Handler) GetAPIKeyUsage(c *gin.Context) {
 	now := time.Now()
 	out := make(map[string]map[string]apiKeyUsageEntry)
 	for _, auth := range manager.List() {
-		if auth == nil {
+		if auth == nil || isFileBackedUsageAuth(auth) {
 			continue
 		}
 		kind, apiKey := auth.AccountInfo()

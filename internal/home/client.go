@@ -2,11 +2,14 @@ package home
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,11 +21,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginstore"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginstore"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -40,12 +47,15 @@ const (
 
 	homeReconnectInterval                     = time.Second
 	homeReconnectFailoverThreshold            = 3
+	homeFailoverFallbackTTL                   = time.Minute // Two Home discovery broadcasts.
 	homeRedisOperationTimeout                 = 3 * time.Second
 	homeRefreshOperationTimeout               = 35 * time.Second
 	homePluginSyncOperationTimeout            = 2 * time.Minute
 	homeSubscriptionReceiveTimeout            = 3 * time.Second
 	credentialConcurrencyNodeHeartbeatTimeout = 20 * time.Second
 	redisChannelCluster                       = "cluster"
+	clientHeartbeatV1                         = "home-heartbeat/1"
+	membershipLeaveV1                         = "home-leave/1"
 )
 
 const pluginSyncUnsupportedErrorType = "plugin_sync_unsupported"
@@ -87,16 +97,18 @@ func IsAmbiguousDispatchError(err error) bool {
 var errClusterDiscoveryTransport = errors.New("home cluster discovery transport failed")
 
 var (
-	ErrDisabled              = errors.New("home client disabled")
-	ErrNotConnected          = errors.New("home not connected")
-	ErrEmptyResponse         = errors.New("home returned empty response")
-	ErrAuthNotFound          = errors.New("home auth not found")
-	ErrConfigNotFound        = errors.New("home config not found")
-	ErrModelsNotFound        = errors.New("home models not found")
-	ErrPluginSyncUnsupported = errors.New("home plugin sync is unsupported")
-	ErrDispatchFenced        = errors.New("home auth dispatch is fenced")
+	ErrDisabled                                 = errors.New("home client disabled")
+	ErrNotConnected                             = errors.New("home not connected")
+	ErrEmptyResponse                            = errors.New("home returned empty response")
+	ErrAuthNotFound                             = errors.New("home auth not found")
+	ErrConfigNotFound                           = errors.New("home config not found")
+	ErrModelsNotFound                           = errors.New("home models not found")
+	ErrPluginSyncUnsupported                    = errors.New("home plugin sync is unsupported")
+	ErrDispatchFenced                           = errors.New("home auth dispatch is fenced")
+	ErrAntigravityAICodeScopeInsufficient       = errors.New("home: antigravity credential missing auth/aicode scope")
+	ErrAntigravityAICodePolicyDenied      error = aicodePolicyDeniedError{}
 	// ErrCompareAndSwapUnsupported reports that this Home predates the CAS command.
-	ErrCompareAndSwapUnsupported = errors.New("home compare-and-swap is unsupported")
+	ErrCompareAndSwapUnsupported = kvstore.ErrCompareAndSwapUnsupported
 )
 
 // isHomeCommandUnsupported reports whether Home rejected a command it does not
@@ -120,6 +132,16 @@ func IsMembershipTakeoverUnavailableError(err error) bool {
 	}
 	message := strings.TrimSpace(strings.ToLower(err.Error()))
 	return message == "membership_takeover_unavailable" || message == "err membership_takeover_unavailable"
+}
+
+// IsMembershipConflictError reports a cluster-wide certificate ownership conflict.
+func IsMembershipConflictError(err error) bool {
+	if err == nil {
+		return false
+	}
+	const conflict = "CPA certificate is already owned by an active membership"
+	message := strings.TrimSpace(err.Error())
+	return message == conflict || message == "ERR "+conflict
 }
 
 // IsLegacyMembershipProtocolError reports whether Home rejected the secure subscription argument count.
@@ -154,12 +176,7 @@ type PluginTask struct {
 	UpdatedAt      time.Time `json:"updated_at"`
 }
 
-type KVSetOptions struct {
-	EX time.Duration
-	PX time.Duration
-	NX bool
-	XX bool
-}
+type KVSetOptions = kvstore.KVSetOptions
 
 type subscriptionCloser interface {
 	Close() error
@@ -190,9 +207,19 @@ type Client struct {
 	lifecycle   config.CredentialConcurrencyConfig
 	limiter     atomic.Pointer[config.CredentialConcurrencyConfig]
 	managed     bool
+	// releaseReady belongs to this acknowledged membership and is never copied to a replacement.
+	releaseReady bool
+	// A live config push cannot change the revision negotiated at SUBSCRIBE.
+	membershipRevision int64
+	leaveToken         string
 
+	schedulerProtocol atomic.Int64
+	clientHeartbeat   atomic.Bool
+	membershipLeave   atomic.Bool
+	decisions         atomic.Bool
 	heartbeatOK       atomic.Bool
 	dispatchFenced    atomic.Bool
+	releaseFenced     atomic.Bool
 	ambiguousDispatch atomic.Bool
 	// casUnsupported latches when Home does not implement the CAS command.
 	// It is deliberately NOT carried across NewLifetime: CAS support is a
@@ -206,7 +233,14 @@ type Client struct {
 	instanceID           string
 	legacyMembership     bool
 	clusterNodes         []clusterNode
+	previousHome         clusterNode
 	reconnectFailures    int
+	failedHomes          map[string]bool
+	fastFailover         bool
+	reconnectSource      clusterNode
+	rollbackSelected     bool // Only the failed target gets one immediate return to its source.
+	balance              clusterBalanceState
+	latency              *clusterLatencyHistory
 }
 
 func New(homeCfg config.HomeConfig) *Client {
@@ -225,17 +259,34 @@ func (c *Client) NewLifetime() *Client {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.newLifetimeLocked()
+}
+
+func (c *Client) newLifetimeLocked() *Client {
 	next := &Client{
 		homeCfg:              c.homeCfg,
 		seedHost:             c.seedHost,
 		seedPort:             c.seedPort,
 		clusterNodes:         append([]clusterNode(nil), c.clusterNodes...),
+		previousHome:         c.previousHome,
 		reconnectFailures:    c.reconnectFailures,
+		failedHomes:          maps.Clone(c.failedHomes),
 		testOperationTimeout: c.testOperationTimeout,
 		instanceID:           c.instanceID,
 		legacyMembership:     c.legacyMembership,
+		balance:              c.balance,
+		latency:              c.latency,
 	}
+	next.balance.registered = false
+	next.balance.reporting = nil
+	next.balance.unsupported = false
+	next.balance.latencySupported = false
 	next.recoveryState.Store(c.recoveryState.Load())
+	if next.balance.moving {
+		next.homeCfg.Host = next.balance.target.IP
+		next.homeCfg.Port = next.balance.target.Port
+		next.pinRecoveryTarget()
+	}
 	return next
 }
 
@@ -289,14 +340,28 @@ func (c *Client) HeartbeatOK() bool {
 	return c.heartbeatOK.Load()
 }
 
-// Close permanently ends this client's dispatch lifetime.
+// DispatchReady also excludes a fenced membership that can still send releases.
+func (c *Client) DispatchReady() bool {
+	return c != nil && !c.dispatchFenced.Load() && c.HeartbeatOK()
+}
+
+// FenceDispatch stops new credential acquisitions while preserving transports and final concurrency releases.
+func (c *Client) FenceDispatch() {
+	if c != nil {
+		c.dispatchFenced.Store(true)
+	}
+}
+
+// Close permanently ends this client's dispatch and release lifetime.
 func (c *Client) Close() {
 	if c == nil {
 		return
 	}
 	c.dispatchFenced.Store(true)
+	c.releaseFenced.Store(true)
 	c.heartbeatOK.Store(false)
 	c.mu.Lock()
+	c.leaveToken = ""
 	commandClient, subscriptionClient, connections := c.detachClientsLocked()
 	releaseClient := c.release
 	c.release = nil
@@ -318,6 +383,8 @@ func (c *Client) closeBootstrapPools() {
 	}
 	c.heartbeatOK.Store(false)
 	c.mu.Lock()
+	c.releaseReady = false
+	c.leaveToken = ""
 	commandClient, subscriptionClient, connections := c.detachClientsLocked()
 	c.mu.Unlock()
 	closeDetachedClients(commandClient, subscriptionClient, connections)
@@ -330,6 +397,7 @@ func (c *Client) AbortAmbiguousDispatch() {
 	}
 	c.ambiguousDispatch.Store(true)
 	c.dispatchFenced.Store(true)
+	c.releaseFenced.Store(true)
 	c.heartbeatOK.Store(false)
 	c.mu.Lock()
 	commandClient, subscriptionClient, connections := c.detachClientsLocked()
@@ -509,16 +577,51 @@ func (c *Client) ensureClients() error {
 		if errOptions != nil {
 			return errOptions
 		}
-		c.sub = redis.NewClient(options)
+		c.sub = newHomeSubscriptionClient(options)
 	}
 	return nil
 }
 
+// A Home membership belongs to one socket. go-redis otherwise redials the
+// failed address and resubscribes before returning a read error to the caller.
+func newHomeSubscriptionClient(options *redis.Options) *redis.Client {
+	dial := options.Dialer
+	var dialed atomic.Bool
+	options.Dialer = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if dialed.Swap(true) {
+			return nil, redis.ErrClosed
+		}
+		return dial(ctx, network, address)
+	}
+	return redis.NewClient(options)
+}
+
 func (c *Client) redisOptionsLocked(addr string) (*redis.Options, error) {
-	tlsConfig, errTLS := c.homeTLSConfigLocked(addr)
+	options, tlsSettings := c.redisOptionsSnapshotLocked(addr)
+	tlsConfig, errTLS := newHomeTLSConfig(tlsSettings, "")
 	if errTLS != nil {
 		return nil, errTLS
 	}
+	options.TLSConfig = tlsConfig
+	options.Dialer = c.trackedRedisDialer(redis.NewDialer(options))
+	return options, nil
+}
+
+// redisOptionsSnapshotLocked copies only values; certificate IO can run after releasing c.mu.
+func (c *Client) redisOptionsSnapshotLocked(addr string) (*redis.Options, config.HomeTLSConfig) {
+	tlsSettings := c.homeCfg.TLS
+	serverName := strings.TrimSpace(tlsSettings.ServerName)
+	if serverName == "" {
+		if tlsSettings.UseTargetServerName {
+			serverName = hostFromAddress(addr)
+		} else {
+			serverName = strings.TrimSpace(c.seedHost)
+		}
+	}
+	if serverName == "" {
+		serverName = strings.TrimSpace(c.homeCfg.Host)
+	}
+	tlsSettings.ServerName = serverName
 	dialTimeout := homeRedisOperationTimeout
 	readTimeout := homeRedisOperationTimeout
 	writeTimeout := homeRedisOperationTimeout
@@ -539,7 +642,6 @@ func (c *Client) redisOptionsLocked(addr string) (*redis.Options, error) {
 	}
 	options := &redis.Options{
 		Addr:                  addr,
-		TLSConfig:             tlsConfig,
 		DialTimeout:           dialTimeout,
 		ReadTimeout:           readTimeout,
 		WriteTimeout:          writeTimeout,
@@ -547,8 +649,7 @@ func (c *Client) redisOptionsLocked(addr string) (*redis.Options, error) {
 		DialerRetries:         1,
 		ContextTimeoutEnabled: true,
 	}
-	options.Dialer = c.trackedRedisDialer(redis.NewDialer(options))
-	return options, nil
+	return options, tlsSettings
 }
 
 type homeDispatchConn struct {
@@ -623,21 +724,6 @@ func cloneRedisOptions(options *redis.Options) *redis.Options {
 		cloned.MaintNotificationsConfig = &maintNotifications
 	}
 	return &cloned
-}
-
-func (c *Client) homeTLSConfigLocked(addr string) (*tls.Config, error) {
-	serverName := strings.TrimSpace(c.homeCfg.TLS.ServerName)
-	if serverName == "" {
-		if c.homeCfg.TLS.UseTargetServerName {
-			serverName = hostFromAddress(addr)
-		} else {
-			serverName = strings.TrimSpace(c.seedHost)
-		}
-	}
-	if serverName == "" {
-		serverName = strings.TrimSpace(c.homeCfg.Host)
-	}
-	return newHomeTLSConfig(c.homeCfg.TLS, serverName)
 }
 
 func hostFromAddress(addr string) string {
@@ -785,6 +871,7 @@ func (c *Client) refreshClusterNodes(ctx context.Context) (bool, error) {
 	if !c.clusterDiscoveryEnabled() {
 		return false, nil
 	}
+
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -805,7 +892,6 @@ func (c *Client) refreshClusterNodes(ctx context.Context) (bool, error) {
 	if errText != nil {
 		return false, errText
 	}
-
 	nodes, errParse := parseClusterNodesPayload([]byte(raw))
 	if errParse != nil {
 		return false, errParse
@@ -813,12 +899,18 @@ func (c *Client) refreshClusterNodes(ctx context.Context) (bool, error) {
 	if len(nodes) == 0 {
 		return false, nil
 	}
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.clusterNodes = nodes
-	c.reconnectFailures = 0
-	return c.switchToNodeLocked(nodes[0]), nil
+	// The disconnected Home may now look least loaded. Keep the chosen target
+	// through the subscription and command probe. Repeated failures can still switch it.
+	state := recoveryState(c.recoveryState.Load())
+	if state == recoveryStateSwitching || state == recoveryStateSwitchingTakeover ||
+		c.balance.moving || c.balance.returning || c.heartbeatOK.Load() {
+		return false, nil
+	}
+	node, ok := c.chooseClusterNodeLocked(nodes, nil, rand.Float64())
+	return ok && c.switchToNodeLocked(node), nil
 }
 
 func parseClusterNodesPayload(raw []byte) ([]clusterNode, error) {
@@ -845,11 +937,17 @@ func (c *Client) updateClusterNodesFromPayload(raw []byte) error {
 
 func normalizeClusterNodes(nodes []clusterNode) []clusterNode {
 	out := make([]clusterNode, 0, len(nodes))
+	seen := make(map[string]bool, len(nodes))
 	for _, node := range nodes {
 		node.IP = strings.TrimSpace(node.IP)
-		if node.IP == "" || node.Port <= 0 {
+		if node.IP == "" || node.Port <= 0 || node.Port > 65535 {
 			continue
 		}
+		address := clusterNodeAddress(node)
+		if seen[address] {
+			continue
+		}
+		seen[address] = true
 		if node.ClientCount < 0 {
 			node.ClientCount = 0
 		}
@@ -869,99 +967,173 @@ func (c *Client) switchToNodeLocked(node clusterNode) bool {
 	if strings.TrimSpace(c.homeCfg.Host) == host && c.homeCfg.Port == node.Port {
 		return false
 	}
+	c.releaseReady = false
+	c.decisions.Store(false)
 	c.homeCfg.Host = host
 	c.homeCfg.Port = node.Port
-	if !c.recoveryState.CompareAndSwap(uint32(recoveryStateStable), uint32(recoveryStateSwitching)) {
-		c.recoveryState.CompareAndSwap(uint32(recoveryStateTakeoverEligible), uint32(recoveryStateSwitchingTakeover))
+	c.pinRecoveryTarget()
+	// A fenced managed lifetime cannot issue new commands or releases. Its
+	// owner must settle any outstanding RPOP before closing the old pools.
+	if c.managed && c.dispatchFenced.Load() && c.releaseFenced.Load() {
+		return true
 	}
 	c.closeClientsLocked()
 	return true
 }
 
-func (c *Client) markReconnectFailure(reason string) {
-	switched, addr := c.failoverAfterReconnectFailure()
-	if switched {
-		log.Warnf("home control center unavailable after repeated %s failures; switching to %s", reason, addr)
+// Keep bootstrap discovery from overriding the recovery target before ACK and probe.
+func (c *Client) pinRecoveryTarget() {
+	if !c.recoveryState.CompareAndSwap(uint32(recoveryStateStable), uint32(recoveryStateSwitching)) {
+		c.recoveryState.CompareAndSwap(uint32(recoveryStateTakeoverEligible), uint32(recoveryStateSwitchingTakeover))
 	}
 }
 
-func (c *Client) failoverAfterReconnectFailure() (bool, string) {
+// FastFailover reports whether this lifetime selected another Home after a
+// transport failure. A replacement must earn its own accelerated retry.
+func (c *Client) FastFailover() bool {
 	if c == nil {
-		return false, ""
+		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.fastFailover
+}
 
-	if !c.clusterDiscoveryEnabledLocked() {
+// ReconnectProbe returns a read-only check of the last acknowledged Home.
+// A PONG selects a fresh, pinned lifetime. It never reopens the fenced client
+// or changes the standby selected for a failed or late probe.
+func (c *Client) ReconnectProbe() func(context.Context) *Client {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	source := c.reconnectSource
+	if !c.fastFailover || source.IP == "" || c.legacyMembership || c.ambiguousDispatch.Load() {
+		return nil
+	}
+	candidate := c.newLifetimeLocked()
+	candidate.homeCfg.Host, candidate.homeCfg.Port = source.IP, source.Port
+	delete(candidate.failedHomes, clusterNodeAddress(source))
+	return func(ctx context.Context) *Client {
+		reply, errPing := candidate.rebalanceCommand(ctx, "", "PING")
+		if errPing != nil || reply != "PONG" {
+			return nil
+		}
+		return candidate
+	}
+}
+
+// homeErr is nil for a local failure with no Home transport error.
+func (c *Client) markReconnectFailure(reason string, homeErr error) {
+	from, _ := c.addr()
+	if switched, addr := c.failoverAfterReconnectFailure(homeErr); switched {
+		log.Warnf("home %s failed at %s; selected failover target %s", reason, from, addr)
+	}
+}
+
+func (c *Client) failoverAfterReconnectFailure(err error) (bool, string) {
+	if c == nil {
+		return false, ""
+	}
+	var preflight *rebalancePreflightError
+	if errors.As(err, &preflight) {
+		// Only RESULT used the source connection. Preflight used a different Home.
+		err = preflight.report
+	}
+	var opErr *net.OpError
+	timeout := isTimeoutError(err)
+	transport := timeout || errors.As(err, &opErr) || errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.fastFailover = false
+	c.reconnectSource = clusterNode{}
+	if !c.clusterDiscoveryEnabledLocked() || c.ambiguousDispatch.Load() || errors.Is(err, net.ErrClosed) {
+		c.reconnectFailures = 0
+		return false, ""
+	}
+	if preflight != nil {
+		c.pinRecoveryTarget()
+		c.recordFailedHomeLocked(preflight.target)
+	}
+	// All Homes share the membership table. Switching away from a reachable
+	// peer cannot release a certificate and can send us back to a dead Home.
+	if IsMembershipConflictError(err) || IsMembershipTakeoverUnavailableError(err) {
+		c.pinRecoveryTarget()
 		c.reconnectFailures = 0
 		return false, ""
 	}
 	c.reconnectFailures++
-	if c.reconnectFailures < homeReconnectFailoverThreshold {
+	// A failed planned handoff rolls back to its own source.
+	if c.balance.moving || (!transport && c.reconnectFailures < homeReconnectFailoverThreshold) {
 		return false, ""
 	}
 	c.reconnectFailures = 0
-
-	return c.switchToNextNodeLocked()
+	// A liveness timeout has already allowed time for transient loss. Only
+	// unexpected disconnects of an established subscription need a second look.
+	if transport && !timeout && preflight == nil && c.releaseReady {
+		c.reconnectSource = clusterNode{IP: strings.TrimSpace(c.homeCfg.Host), Port: c.homeCfg.Port}
+	}
+	return c.switchToNextNodeLocked(transport)
 }
 
-func (c *Client) failoverAfterSubscriptionTimeout() (bool, string) {
-	if c == nil {
+func (c *Client) recordFailedHomeLocked(address string) {
+	if c.failedHomes == nil {
+		c.failedHomes = make(map[string]bool)
+	}
+	c.failedHomes[address] = true
+}
+
+func (c *Client) nextHomeLocked(transport bool) (clusterNode, bool) {
+	node, ok := c.chooseClusterNodeLocked(c.clusterNodes, c.failedHomes, rand.Float64())
+	if !ok && c.seedHost != "" && c.seedPort > 0 {
+		node = clusterNode{IP: c.seedHost, Port: c.seedPort}
+		ok = !c.failedHomes[clusterNodeAddress(node)]
+	}
+	// A rolling restart can finish before the next cluster broadcast. Only
+	// try the previous proven endpoint after live candidates and the seed.
+	if !ok && transport && time.Since(c.previousHome.LastSeenAt) < homeFailoverFallbackTTL {
+		node = c.previousHome
+		ok = !c.failedHomes[clusterNodeAddress(node)]
+	}
+	return node, ok
+}
+
+func (c *Client) switchToNextNodeLocked(transport bool) (bool, string) {
+	// Try each address once before revisiting a lower-load peer that failed.
+	current, _ := c.addrLocked()
+	c.recordFailedHomeLocked(current)
+	node, ok := c.nextHomeLocked(transport)
+	if !ok && !transport && len(c.failedHomes) > 1 {
+		// This Home already exhausted its ordinary retries. Start the next
+		// round elsewhere without granting it another full set of attempts.
+		clear(c.failedHomes)
+		c.recordFailedHomeLocked(current)
+		node, ok = c.nextHomeLocked(transport)
+	}
+	if !ok {
+		c.failedHomes = nil
 		return false, ""
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if !c.clusterDiscoveryEnabledLocked() {
-		c.reconnectFailures = 0
+	if transport && c.releaseReady && (c.homeCfg.Host != c.seedHost || c.homeCfg.Port != c.seedPort) {
+		c.previousHome = clusterNode{IP: c.homeCfg.Host, Port: c.homeCfg.Port, LastSeenAt: time.Now()}
+	}
+	if !c.switchToNodeLocked(node) {
 		return false, ""
 	}
-	c.reconnectFailures = 0
-	return c.switchToNextNodeLocked()
-}
-
-func (c *Client) switchToNextNodeLocked() (bool, string) {
-	currentHost := strings.TrimSpace(c.homeCfg.Host)
-	currentPort := c.homeCfg.Port
-	candidates := append([]clusterNode(nil), c.clusterNodes...)
-	if strings.TrimSpace(c.seedHost) != "" && c.seedPort > 0 {
-		candidates = append(candidates, clusterNode{IP: c.seedHost, Port: c.seedPort})
-	}
-	for _, node := range candidates {
-		host := strings.TrimSpace(node.IP)
-		if host == "" || node.Port <= 0 {
-			continue
-		}
-		if host == currentHost && node.Port == currentPort {
-			continue
-		}
-		if c.switchToNodeLocked(clusterNode{IP: host, Port: node.Port}) {
-			addr, _ := c.addrLocked()
-			return true, addr
-		}
-	}
-	return false, ""
-}
-
-func (c *Client) markSubscriptionTimeout() {
-	switched, addr := c.failoverAfterSubscriptionTimeout()
-	if switched {
-		log.Warnf("home subscription heartbeat timeout; switching to %s", addr)
-	}
-}
-
-func (c *Client) resetReconnectFailures() {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.reconnectFailures = 0
-	c.mu.Unlock()
+	c.fastFailover = transport
+	return true, clusterNodeAddress(node)
 }
 
 func (c *Client) GetConfig(ctx context.Context) ([]byte, error) {
-	if errRefresh := c.refreshBestClusterNode(ctx); errors.Is(errRefresh, errClusterDiscoveryTransport) {
-		return nil, errRefresh
+	// The claimed target was pinned and discovered during preflight. Read its
+	// config again after settling dispatches so no stale snapshot is applied.
+	if !c.RebalancePending() {
+		if errRefresh := c.refreshBestClusterNode(ctx); errors.Is(errRefresh, errClusterDiscoveryTransport) {
+			return nil, errRefresh
+		}
 	}
 	cmd, errClient := c.commandClient()
 	if errClient != nil {
@@ -977,6 +1149,9 @@ func (c *Client) GetConfig(ctx context.Context) ([]byte, error) {
 	if len(raw) == 0 {
 		return nil, ErrEmptyResponse
 	}
+	if errDecode := c.updateSchedulerProtocol(raw); errDecode != nil {
+		return nil, errDecode
+	}
 	return raw, nil
 }
 
@@ -989,6 +1164,10 @@ func (c *Client) GetModels(ctx context.Context, headers http.Header, query url.V
 		Type:    "models",
 		Headers: headersToLowerMap(headers),
 		Query:   queryToLowerMap(query),
+	}
+	if query.Has("client_version") {
+		// Match the HTTP handler's first value when the parameter is repeated.
+		req.Query["client_version"] = query.Get("client_version")
 	}
 	keyBytes, err := json.Marshal(&req)
 	if err != nil {
@@ -1007,42 +1186,38 @@ func (c *Client) GetModels(ctx context.Context, headers http.Header, query url.V
 	return raw, nil
 }
 
-func buildKVSetArgs(key string, value []byte, opts KVSetOptions) ([]any, error) {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return nil, fmt.Errorf("home kv: key is empty")
+func (c *Client) AuthorizeLocalExecutor(ctx context.Context, model string, headers http.Header, query url.Values) (LocalExecutorDecision, error) {
+	cmd, errClient := c.commandClient()
+	if errClient != nil {
+		return LocalExecutorDecision{}, errClient
 	}
-	if opts.EX > 0 && opts.PX > 0 {
-		return nil, fmt.Errorf("home kv: EX and PX are mutually exclusive")
+	request, errMarshal := json.Marshal(modelsRequest{
+		Type: "local-plugin-dispatch", Model: model,
+		Headers: headersToLowerMap(headers), Query: queryToLowerMap(query),
+	})
+	if errMarshal != nil {
+		return LocalExecutorDecision{}, errMarshal
 	}
-	if opts.EX < 0 || opts.PX < 0 {
-		return nil, fmt.Errorf("home kv: ttl must not be negative")
+	raw, errGet := cmd.Get(ctx, string(request)).Bytes()
+	if errGet != nil {
+		return LocalExecutorDecision{}, errGet
 	}
-	if opts.NX && opts.XX {
-		return nil, fmt.Errorf("home kv: NX and XX are mutually exclusive")
+	if c.dispatchFenced.Load() {
+		return LocalExecutorDecision{}, ErrDispatchFenced
 	}
+	var decision LocalExecutorDecision
+	if errDecode := json.Unmarshal(raw, &decision); errDecode != nil {
+		return LocalExecutorDecision{}, errDecode
+	}
+	return decision, nil
+}
 
-	args := []any{key, append([]byte(nil), value...)}
-	if opts.EX > 0 {
-		args = append(args, "EX", durationCeil(opts.EX, time.Second))
-	}
-	if opts.PX > 0 {
-		args = append(args, "PX", durationCeil(opts.PX, time.Millisecond))
-	}
-	if opts.NX {
-		args = append(args, "NX")
-	}
-	if opts.XX {
-		args = append(args, "XX")
-	}
-	return args, nil
+func buildKVSetArgs(key string, value []byte, opts KVSetOptions) ([]any, error) {
+	return kvstore.BuildSetArgs(key, value, opts)
 }
 
 func durationCeil(value time.Duration, unit time.Duration) int64 {
-	if value <= 0 || unit <= 0 {
-		return 0
-	}
-	return int64((value + unit - 1) / unit)
+	return kvstore.DurationCeil(value, unit)
 }
 
 func (c *Client) KVGet(ctx context.Context, key string) ([]byte, bool, error) {
@@ -1124,7 +1299,7 @@ func (c *Client) KVCompareAndSwap(ctx context.Context, key string, expected []by
 	if errCAS != nil {
 		if isHomeCommandUnsupported(errCAS) {
 			if c.casUnsupported.CompareAndSwap(false, true) {
-				log.Warnf("home kv: this Home does not implement the CAS command; Antigravity and Codex reasoning replay are disabled until Home is upgraded")
+				log.Warn("home kv: upgrade Home to enable CAS-backed state for reasoning replay and Copilot Fusion continuations")
 			}
 			return false, ErrCompareAndSwapUnsupported
 		}
@@ -1296,6 +1471,10 @@ func newAuthDispatchRequest(requestedModel string, sessionID string, parentSessi
 		values := append([]string{}, (*excludedAuthIDs)...)
 		excludedAuthIDsCopy = &values
 	}
+	nodeKind := strings.TrimSpace(headers.Get("X-Node-Kind"))
+	if nodeKind == "" {
+		nodeKind = strings.TrimSpace(headers.Get("x-node-kind"))
+	}
 	return authDispatchRequest{
 		Type:                "auth",
 		Model:               requestedModel,
@@ -1303,11 +1482,42 @@ func newAuthDispatchRequest(requestedModel string, sessionID string, parentSessi
 		ConcurrencyProtocol: 1,
 		SessionID:           strings.TrimSpace(sessionID),
 		ParentSessionID:     strings.TrimSpace(parentSessionID),
+		NodeKind:            nodeKind,
 		Headers:             headersToLowerMap(headers),
 		CredentialPolicy:    strings.TrimSpace(credentialPolicy),
 		ExcludedAuthIDs:     excludedAuthIDsCopy,
 		PinnedAuthID:        strings.TrimSpace(pinnedAuthID),
 	}
+}
+
+const maxDispatchSessionAliases = 8
+
+func normalizeDispatchSessionAliases(aliases []string, sessionID string, parentSessionID string) []string {
+	if len(aliases) == 0 {
+		return nil
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	parentSessionID = strings.TrimSpace(parentSessionID)
+	seen := make(map[string]struct{}, len(aliases))
+	out := make([]string, 0, min(len(aliases), maxDispatchSessionAliases))
+	for _, raw := range aliases {
+		alias := strings.TrimSpace(raw)
+		if alias == "" || alias == sessionID || alias == parentSessionID {
+			continue
+		}
+		if _, exists := seen[alias]; exists {
+			continue
+		}
+		seen[alias] = struct{}{}
+		out = append(out, alias)
+		if len(out) >= maxDispatchSessionAliases {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func newAuthDispatchRequestWithRetryRound(requestedModel string, sessionID string, parentSessionID string, headers http.Header, count int, credentialPolicy string, retryRound int, excludedAuthIDs *[]string, pinnedAuthID string) authDispatchRequest {
@@ -1381,6 +1591,13 @@ func (c *Client) rPopAuth(ctx context.Context, requestedModel string, sessionID 
 	} else {
 		req = newAuthDispatchRequestWithRetryRound(requestedModel, sessionID, parentSessionID, headers, count, credentialPolicy, *retryRound, excludedAuthIDs, pinnedAuthID)
 	}
+	if input, ok := ctx.Value(schedulerContextKey{}).(SchedulerContext); ok {
+		req.SchedulerContext = &input
+	}
+	req.ExecutorPlugins, _ = ctx.Value(executorPluginsContextKey{}).(map[string][]string)
+	if aliases, ok := ctx.Value(sessionAliasesContextKey{}).([]string); ok && len(aliases) > 0 {
+		req.SessionAliases = normalizeDispatchSessionAliases(aliases, req.SessionID, req.ParentSessionID)
+	}
 	keyBytes, errMarshal := json.Marshal(&req)
 	if errMarshal != nil {
 		return nil, errMarshal
@@ -1398,7 +1615,7 @@ func (c *Client) rPopAuth(ctx context.Context, requestedModel string, sessionID 
 	conn := cmd.Conn()
 	defer func() {
 		if errClose := conn.Close(); errClose != nil {
-			log.WithError(errClose).Debug("Home auth dispatch connection close failed")
+			log.Debugf("Home auth dispatch connection close failed: %v", errClose)
 		}
 	}()
 	if errProbe := conn.Ping(ctx).Err(); errProbe != nil {
@@ -1463,6 +1680,159 @@ func (c *Client) GetRefreshAuth(ctx context.Context, authIndex string, accessTok
 	return raw, nil
 }
 
+type aicodePolicyDeniedError struct{}
+
+func (aicodePolicyDeniedError) Error() string {
+	return "home: antigravity aicode token denied by upstream policy"
+}
+func (aicodePolicyDeniedError) StatusCode() int       { return http.StatusForbidden }
+func (aicodePolicyDeniedError) IsRequestScoped() bool { return true }
+func (aicodePolicyDeniedError) IsRequestStop() bool   { return true }
+
+func isUnsupportedAICodeTokenError(errType, errMsg string) bool {
+	if strings.EqualFold(strings.TrimSpace(errType), "unsupported_type") {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(errMsg))
+	return strings.Contains(lower, "unsupported type") || strings.Contains(lower, "unsupported_type")
+}
+
+func matchHomeAICodeVerifiedBinding(top ojson.Result, field, expected string) bool {
+	expected = strings.TrimSpace(expected)
+	if expected == "" {
+		return false
+	}
+	node := top.Get(field)
+	if !node.Exists() || node.Type != ojson.String {
+		return false
+	}
+	actual := strings.TrimSpace(node.String())
+	if actual == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) == 1
+}
+
+// GetAntigravityAICodeToken requests an on-demand downscoped auth/aicode access
+// token for authIndex over the authenticated Home RESP command channel.
+func (c *Client) GetAntigravityAICodeToken(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256 string) (accessToken string, expiresIn int, err error) {
+	return c.GetAntigravityAICodeTokenWithForceRefresh(ctx, authIndex, grantScope, observedAccessTokenSHA256, "")
+}
+
+// GetAntigravityAICodeTokenWithForceRefresh requests an on-demand downscoped
+// auth/aicode access token and optionally passes the SHA-256 fingerprint of a
+// rejected aicode token with force_refresh=true so updated Home servers evict
+// the matching cached token and re-mint (older servers ignore the extra fields).
+func (c *Client) GetAntigravityAICodeTokenWithForceRefresh(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256, rejectedAICodeTokenSHA256 string) (accessToken string, expiresIn int, err error) {
+	cmd, errClient := c.commandClient()
+	if errClient != nil {
+		return "", 0, errClient
+	}
+	authIndex = strings.TrimSpace(authIndex)
+	if authIndex == "" {
+		return "", 0, fmt.Errorf("home: auth_index is empty")
+	}
+	grantScope = strings.TrimSpace(grantScope)
+	observedAccessTokenSHA256 = strings.TrimSpace(observedAccessTokenSHA256)
+	rejectedAICodeTokenSHA256 = strings.TrimSpace(rejectedAICodeTokenSHA256)
+	if grantScope == "" && observedAccessTokenSHA256 == "" {
+		return "", 0, ErrAuthNotFound
+	}
+	req := aicodeTokenRequest{
+		Type:                      "aicode-token",
+		AuthIndex:                 authIndex,
+		GrantScope:                grantScope,
+		ObservedAccessTokenSHA256: observedAccessTokenSHA256,
+		RejectedAICodeTokenSHA256: rejectedAICodeTokenSHA256,
+		ForceRefresh:              rejectedAICodeTokenSHA256 != "",
+	}
+	keyBytes, errMarshal := json.Marshal(&req)
+	if errMarshal != nil {
+		return "", 0, errMarshal
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	raw, errGet := boundedAICodeTokenGET(ctx, cmd.Options(), string(keyBytes))
+	if errors.Is(errGet, redis.Nil) {
+		return "", 0, ErrAuthNotFound
+	}
+	if errGet != nil {
+		if isUnsupportedAICodeTokenError("", errGet.Error()) {
+			return "", 0, ErrAntigravityAICodeScopeInsufficient
+		}
+		return "", 0, errGet
+	}
+	if len(raw) == 0 {
+		return "", 0, ErrEmptyResponse
+	}
+	if len(raw) > maxHomeAICodeTokenResponseBytes {
+		return "", 0, errHomeAICodeTokenResponseLimit
+	}
+	if !ojson.ValidBytes(raw) {
+		return "", 0, fmt.Errorf("home: invalid aicode-token JSON response")
+	}
+	top := ojson.ParseBytes(raw)
+	if !top.IsObject() {
+		return "", 0, fmt.Errorf("home: invalid aicode-token JSON response")
+	}
+	if errNode := top.Get("error"); errNode.Exists() && errNode.Type != ojson.Null {
+		var errType, errMsg string
+		if errNode.IsObject() {
+			errType = strings.TrimSpace(errNode.Get("type").String())
+			if errType == "" {
+				errType = strings.TrimSpace(errNode.Get("code").String())
+			}
+			errMsg = strings.TrimSpace(errNode.Get("message").String())
+		} else {
+			errMsg = strings.TrimSpace(errNode.String())
+		}
+		switch strings.ToLower(errType) {
+		case "scope_insufficient", "unsupported_type":
+			return "", 0, ErrAntigravityAICodeScopeInsufficient
+		case "invalid_aicode_token":
+			return "", 0, antigravity.ErrInvalidAICodeToken
+		case "aicode_policy_denied":
+			return "", 0, ErrAntigravityAICodePolicyDenied
+		case "auth_not_found", "auth_mismatch":
+			return "", 0, ErrAuthNotFound
+		}
+		if isUnsupportedAICodeTokenError(errType, errMsg) {
+			return "", 0, ErrAntigravityAICodeScopeInsufficient
+		}
+		if errType != "" && errMsg != "" {
+			return "", 0, fmt.Errorf("home aicode-token error (%s): %s", errType, errMsg)
+		}
+		if errType != "" {
+			return "", 0, fmt.Errorf("home aicode-token error: %s", errType)
+		}
+		if errMsg != "" {
+			return "", 0, fmt.Errorf("home aicode-token error: %s", errMsg)
+		}
+		return "", 0, fmt.Errorf("home aicode-token error")
+	}
+
+	// Verify credential binding BEFORE validating scope/token fields so an
+	// unverified or mismatched response for another credential returns
+	// ErrAuthNotFound without poisoning the caller's 1h scope cooldown.
+	if grantScope != "" {
+		if !matchHomeAICodeVerifiedBinding(top, "verified_grant_scope", grantScope) {
+			return "", 0, ErrAuthNotFound
+		}
+	} else if !matchHomeAICodeVerifiedBinding(top, "verified_access_token_sha256", observedAccessTokenSHA256) {
+		return "", 0, ErrAuthNotFound
+	}
+	token, expires, errGrant := antigravity.ParseAICodeTokenGrant(raw)
+	if errors.Is(errGrant, antigravity.ErrUnusableAICodeTokenGrant) {
+		return "", 0, ErrAntigravityAICodeScopeInsufficient
+	}
+	if errGrant != nil {
+		return "", 0, fmt.Errorf("home: %w", errGrant)
+	}
+	return token, int(min(expires, antigravity.AICodeTokenMaxTTLSeconds)), nil
+}
+
 func (c *Client) LPushUsage(ctx context.Context, payload []byte) error {
 	cmd, errClient := c.commandClient()
 	if errClient != nil {
@@ -1500,12 +1870,8 @@ func (c *Client) PushConcurrencyRelease(ctx context.Context, frame ConcurrencyRe
 }
 
 func (c *Client) concurrencyReleaseClient() (*redis.Client, error) {
-	if c == nil || c.dispatchFenced.Load() {
+	if c == nil || c.releaseFenced.Load() {
 		return nil, ErrDispatchFenced
-	}
-	state := recoveryState(c.recoveryState.Load())
-	if state == recoveryStateTakeoverEligible || state == recoveryStateSwitching || state == recoveryStateSwitchingTakeover {
-		return nil, ErrNotConnected
 	}
 	if !c.Enabled() {
 		return nil, ErrDisabled
@@ -1513,11 +1879,14 @@ func (c *Client) concurrencyReleaseClient() (*redis.Client, error) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.dispatchFenced.Load() {
+	if c.releaseFenced.Load() {
 		return nil, ErrDispatchFenced
 	}
-	state = recoveryState(c.recoveryState.Load())
-	if state == recoveryStateTakeoverEligible || state == recoveryStateSwitching || state == recoveryStateSwitchingTakeover {
+	state := recoveryState(c.recoveryState.Load())
+	// Preparing takeover does not move membership. The acknowledged source owns final releases
+	// until Close; an unacknowledged replacement or a switched address does not inherit that right.
+	ownsSource := state == recoveryStateTakeoverEligible && c.releaseReady
+	if state != recoveryStateStable && !ownsSource {
 		return nil, ErrNotConnected
 	}
 	if c.release != nil {
@@ -1559,14 +1928,38 @@ func (c *Client) RPushAppLog(ctx context.Context, payload []byte) error {
 }
 
 func (c *Client) RPushPluginStatus(ctx context.Context, payload []byte) error {
-	cmd, errClient := c.commandClient()
-	if errClient != nil {
-		return errClient
+	options, errOptions := c.pluginSyncCommandOptions()
+	if errOptions != nil {
+		return errOptions
 	}
 	if len(payload) == 0 {
 		return nil
 	}
-	return cmd.RPush(ctx, redisKeyPluginStatus, payload).Err()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Plugin cancellation owns only this command's transport, never dispatch or release connections.
+	baseDialer := options.Dialer
+	if baseDialer == nil {
+		baseDialer = contextRedisDialer(options)
+	}
+	options.Dialer = func(dialCtx context.Context, network, address string) (net.Conn, error) {
+		conn, errDial := baseDialer(dialCtx, network, address)
+		if errDial != nil {
+			return nil, errDial
+		}
+		return newPluginSyncCancelableConn(ctx, conn), nil
+	}
+	statusClient := redis.NewClient(options)
+	errPush := statusClient.RPush(ctx, redisKeyPluginStatus, payload).Err()
+	errClose := statusClient.Close()
+	if errContext := ctx.Err(); errContext != nil {
+		return errContext
+	}
+	if errClose != nil {
+		return errors.Join(errPush, fmt.Errorf("close plugin status client: %w", errClose))
+	}
+	return errPush
 }
 
 func (c *Client) GetPluginTasks(ctx context.Context) ([]PluginTask, error) {
@@ -1668,7 +2061,7 @@ func newPluginSyncCommandClient(ctx context.Context, template *redis.Options) *r
 	options.MaintNotificationsConfig = &maintnotifications.Config{Mode: maintnotifications.ModeDisabled}
 	baseDialer := options.Dialer
 	if baseDialer == nil {
-		baseDialer = pluginSyncDialer(options)
+		baseDialer = contextRedisDialer(options)
 	}
 	options.Dialer = func(dialCtx context.Context, network string, address string) (net.Conn, error) {
 		conn, errDial := baseDialer(dialCtx, network, address)
@@ -1682,7 +2075,8 @@ func newPluginSyncCommandClient(ctx context.Context, template *redis.Options) *r
 	return redis.NewClient(options)
 }
 
-func pluginSyncDialer(options *redis.Options) func(context.Context, string, string) (net.Conn, error) {
+// contextRedisDialer keeps both the TCP dial and the TLS handshake cancellable.
+func contextRedisDialer(options *redis.Options) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network string, address string) (net.Conn, error) {
 		dialer := &net.Dialer{Timeout: options.DialTimeout, KeepAlive: 5 * time.Minute}
 		conn, errDial := dialer.DialContext(ctx, network, address)
@@ -1702,20 +2096,34 @@ func pluginSyncDialer(options *redis.Options) func(context.Context, string, stri
 
 type pluginSyncCancelableConn struct {
 	net.Conn
-	done chan struct{}
-	once sync.Once
+	ctx                 context.Context
+	stopCancel          func() bool
+	once                sync.Once
+	closeUnderlyingOnce sync.Once
 }
 
 func newPluginSyncCancelableConn(ctx context.Context, conn net.Conn) net.Conn {
-	wrapped := &pluginSyncCancelableConn{Conn: conn, done: make(chan struct{})}
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = closeUnderlyingTransport(conn)
-		case <-wrapped.done:
-		}
-	}()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wrapped := &pluginSyncCancelableConn{
+		Conn: conn,
+		ctx:  ctx,
+	}
+	wrapped.stopCancel = context.AfterFunc(ctx, wrapped.closeUnderlying)
+	if ctx.Err() != nil {
+		wrapped.closeUnderlying()
+	}
 	return wrapped
+}
+
+func (c *pluginSyncCancelableConn) closeUnderlying() {
+	if c == nil || c.Conn == nil {
+		return
+	}
+	c.closeUnderlyingOnce.Do(func() {
+		_ = closeUnderlyingTransport(c.Conn)
+	})
 }
 
 func closeUnderlyingTransport(conn net.Conn) error {
@@ -1755,7 +2163,14 @@ func (c *pluginSyncCancelableConn) Close() error {
 	if c == nil || c.Conn == nil {
 		return net.ErrClosed
 	}
-	c.once.Do(func() { close(c.done) })
+	defer c.once.Do(func() {
+		if c.stopCancel != nil {
+			c.stopCancel()
+		}
+	})
+	if c.ctx != nil && c.ctx.Err() != nil {
+		c.closeUnderlying()
+	}
 	return c.Conn.Close()
 }
 
@@ -1865,10 +2280,27 @@ func (c *Client) markMembershipTakeoverEligible() {
 
 func (c *Client) rebuildCommandPoolAndProbe(ctx context.Context) error {
 	c.promoteSubscription()
-	if errPing := c.Ping(ctx); errPing != nil {
-		return errPing
+	command, errClient := c.commandClient()
+	if errClient != nil {
+		return errClient
 	}
+	// Cancellation alone may not interrupt a Redis read. Only the unproven
+	// command pool belongs to this probe; leave it alone after promotion.
+	stop := context.AfterFunc(ctx, func() { _ = command.Close() })
+	defer stop()
+	return command.Ping(ctx).Err()
+}
+
+// A successful probe activates the acknowledged membership for registration.
+// The caller serializes this with fencing.
+func (c *Client) activateSubscriptionLocked(sub *redis.Client) error {
+	if sub == nil || c.sub != sub || c.dispatchFenced.Load() || c.releaseFenced.Load() {
+		return ErrDispatchFenced
+	}
+	c.releaseReady = true
+	c.membershipRevision = c.lifecycle.LifecycleConfigRevision
 	c.recoveryState.Store(uint32(recoveryStateStable))
+	c.heartbeatOK.Store(true)
 	return nil
 }
 
@@ -1883,7 +2315,7 @@ func (c *Client) promoteSubscription() {
 	c.mu.Unlock()
 	if commandClient != nil {
 		if errClose := commandClient.Close(); errClose != nil {
-			log.WithError(errClose).Warn("Home bootstrap command client close failed")
+			log.Warnf("Home bootstrap command client close failed: %v", errClose)
 		}
 	}
 }
@@ -1896,12 +2328,25 @@ func (c *Client) handleSubscriptionPayload(ctx context.Context, channel string, 
 
 	switch strings.ToLower(strings.TrimSpace(channel)) {
 	case redisChannelConfig:
-		if onConfig == nil {
+		if onConfig != nil {
+			if errApply := onConfig([]byte(payload)); errApply != nil {
+				return errApply
+			}
+		}
+		return c.updateSchedulerProtocol([]byte(payload))
+	case redisChannelCluster:
+		if errUpdate := c.updateClusterNodesFromPayload([]byte(payload)); errUpdate != nil {
+			return errUpdate
+		}
+		c.mu.Lock()
+		reporting := c.balance.reporting
+		c.mu.Unlock()
+		if reporting != nil {
 			return nil
 		}
-		return onConfig([]byte(payload))
-	case redisChannelCluster:
-		return c.updateClusterNodesFromPayload([]byte(payload))
+		return c.syncClusterBalance(ctx)
+	case redisChannelRebalance:
+		return c.executeClusterRebalance(ctx, []byte(payload))
 	default:
 		return nil
 	}
@@ -1923,7 +2368,7 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 	c.closeBootstrapPools()
 	if errEnsure := c.ensureClients(); errEnsure != nil {
 		if ctx.Err() == nil {
-			c.markReconnectFailure("connect")
+			c.markReconnectFailure("connect", errEnsure)
 		}
 		return c.endConfigSubscriberLifetime(errEnsure)
 	}
@@ -1931,88 +2376,331 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 	raw, errGet := c.GetConfig(ctx)
 	if errGet != nil {
 		if ctx.Err() == nil {
-			c.markReconnectFailure("config fetch")
+			c.markReconnectFailure("config fetch", errGet)
 		}
 		return c.endConfigSubscriberLifetime(errGet)
 	}
 	if errApply := onConfig(raw); errApply != nil {
+		if ctx.Err() == nil {
+			c.markReconnectFailure("config apply", nil)
+		}
 		return c.endConfigSubscriberLifetime(errApply)
 	}
 
 	sub, errSubClient := c.subscriptionClient()
 	if errSubClient != nil {
 		if ctx.Err() == nil {
-			c.markReconnectFailure("subscribe client")
+			c.markReconnectFailure("subscribe client", errSubClient)
 		}
 		return c.endConfigSubscriberLifetime(errSubClient)
 	}
 	args, receiveTimeout := c.subscriptionParameters()
-	pubsub := sub.Subscribe(ctx, args...)
-	if pubsub == nil {
+	// Negotiate once for this socket. Later config pushes must not change its
+	// heartbeat mode, or the membership arguments used for takeover.
+	heartbeatPayload := ""
+	subscribeArgs := args
+	if c.clientHeartbeat.Load() {
+		heartbeatPayload = clientHeartbeatV1
+		subscribeArgs = append(subscribeArgs, heartbeatPayload)
+	}
+	// Only a versioned, managed subscription can request a leave receipt.
+	// Older Homes see exactly their original SUBSCRIBE arguments.
+	leave := len(args) >= 3 && heartbeatPayload != "" && c.membershipLeave.Load() && c.managedLifetime()
+	if leave {
+		subscribeArgs = append(subscribeArgs, membershipLeaveV1)
+	}
+	// Client.Subscribe discards the initial dial/write error when passed channels.
+	pubsub := sub.Subscribe(ctx)
+	if errSubscribe := pubsub.Subscribe(ctx, subscribeArgs...); errSubscribe != nil {
 		if ctx.Err() == nil {
-			c.markReconnectFailure("subscribe")
+			c.markReconnectFailure("subscribe", errSubscribe)
 		}
-		return c.endConfigSubscriberLifetime(ErrNotConnected)
+		return c.endConfigSubscriberLifetimeWithSubscription(errSubscribe, pubsub, "subscribe failure")
 	}
 
-	if errACK := receiveSubscriptionACKs(ctx, pubsub, receiveTimeout, args[:1]); errACK != nil {
+	errACK := receiveSubscriptionACKs(ctx, pubsub, receiveTimeout, args[:1])
+	if leave && IsLegacyMembershipProtocolError(errACK) && ctx.Err() == nil {
+		// A rolling downgrade can replace Home between GET and SUBSCRIBE.
+		// Only an explicit arity rejection proves no membership was created.
+		leave = false
+		if errACK = pubsub.Subscribe(ctx, subscribeArgs[:len(subscribeArgs)-1]...); errACK == nil {
+			errACK = receiveSubscriptionACKs(ctx, pubsub, receiveTimeout, args[:1])
+		}
+	}
+	if errACK != nil {
 		if ctx.Err() == nil {
-			c.markReconnectFailure("subscribe")
+			c.markReconnectFailure("subscribe", errACK)
 		}
 		return c.endConfigSubscriberLifetimeWithSubscription(errACK, pubsub, "failed ACK")
 	}
+	firstDeadline := time.Now().Add(receiveTimeout)
 	// A protocol-one ACK means Home already committed this membership. Preserve it if the command probe fails.
 	if len(args) > 1 {
 		c.markMembershipTakeoverEligible()
 	}
 
-	if errProbe := c.rebuildCommandPoolAndProbe(ctx); errProbe != nil {
-		if ctx.Err() == nil {
-			c.markReconnectFailure("command probe")
+	// Membership is live at ACK. Keep renewing it while the independent
+	// command pool connects, without publishing the client as ready yet.
+	receiveCtx, cancelReceive := context.WithCancelCause(ctx)
+	events := make(chan any, 16)
+	receiveDone := make(chan struct{})
+	c.mu.Lock()
+	if c.latency == nil {
+		c.latency = &clusterLatencyHistory{entries: make(map[string]clusterLatencyEntry)}
+	}
+	sampler := &clusterRTTSampler{history: c.latency, node: clusterNode{IP: c.homeCfg.Host, Port: c.homeCfg.Port}}
+	c.mu.Unlock()
+	// Serialize fencing and the last accepted deadline with probe completion.
+	// Never hold this lock across network I/O or consumer callbacks.
+	var livenessMu sync.Mutex
+	deadline := firstDeadline
+	failReceive := func(errReceive error) {
+		livenessMu.Lock()
+		defer livenessMu.Unlock()
+		if !errors.Is(context.Cause(receiveCtx), ErrRebalanceRequested) {
+			if ctx.Err() == nil {
+				if c.heartbeatOK.Load() {
+					c.markMembershipTakeoverEligible()
+				}
+				c.releaseFenced.Store(true)
+			}
+			// Graceful cancellation stops new work but keeps final releases available until Close.
+			c.dispatchFenced.Store(true)
 		}
+		c.heartbeatOK.Store(false)
+		cancelReceive(errReceive)
+	}
+	stopReceive := context.AfterFunc(receiveCtx, func() {
+		// Close this lifetime's dedicated Redis pool before PubSub.Close:
+		// the pool can interrupt a blocked PING without taking the PubSub mutex.
+		c.mu.Lock()
+		owned := c.sub == sub
+		if owned {
+			c.sub = nil
+		}
+		c.mu.Unlock()
+		if owned {
+			_ = sub.Close()
+		}
+		_ = pubsub.Close()
+	})
+	// PubSub.Ping holds the same mutex ReceiveTimeout needs before it can
+	// return. Fence independently even when a socket write owns that mutex.
+	watchdog := time.NewTimer(time.Until(firstDeadline))
+	defer watchdog.Stop()
+	var workers sync.WaitGroup
+	workers.Go(func() {
+		select {
+		case <-receiveCtx.Done():
+		case <-watchdog.C:
+			if receiveCtx.Err() == nil {
+				failReceive(os.ErrDeadlineExceeded)
+			}
+		}
+	})
+	if heartbeatPayload != "" {
+		workers.Go(func() {
+			// A telemetry RPC or config callback can block for longer than a heartbeat.
+			interval := min(time.Second, max(time.Millisecond, receiveTimeout/3))
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for receiveCtx.Err() == nil {
+				if errPing := pubsub.Ping(receiveCtx, heartbeatPayload); errPing != nil {
+					failReceive(fmt.Errorf("Home subscription heartbeat PING: %w", errPing))
+					return
+				}
+				select {
+				case <-receiveCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		})
+	}
+	go func() {
+		defer close(receiveDone)
+		for {
+			event, errReceive := receiveSubscriptionEvent(receiveCtx, pubsub, sampler, deadline)
+			if errReceive == nil {
+				// Only a persisted heartbeat PONG renews liveness. Config, cluster traffic,
+				// and RTT echoes cannot extend the deadline while the consumer is busy.
+				if pong, ok := event.(*redis.Pong); ok {
+					if pong != nil && pong.Payload == heartbeatPayload {
+						livenessMu.Lock()
+						now := time.Now()
+						next := now.Add(receiveTimeout)
+						active := now.Before(deadline) && watchdog.Reset(time.Until(next))
+						if active {
+							deadline = next
+						}
+						livenessMu.Unlock()
+						if !active {
+							// A late PONG cannot revive an expired subscription.
+							failReceive(os.ErrDeadlineExceeded)
+							return
+						}
+					}
+					continue
+				}
+				if msg, ok := event.(*redis.Message); leave && ok && msg != nil && msg.Channel == membershipLeaveV1 {
+					if len(msg.Payload) > 0 && len(msg.Payload) <= 128 {
+						c.mu.Lock()
+						c.leaveToken = msg.Payload
+						c.mu.Unlock()
+					}
+					leave = false
+					continue
+				}
+				select {
+				case events <- event:
+					continue
+				case <-receiveCtx.Done():
+					errReceive = context.Cause(receiveCtx)
+				default:
+					// Bounded backpressure fails the lifetime rather than dropping control messages.
+					errReceive = fmt.Errorf("Home subscription consumer backlog exceeded")
+				}
+			}
+			failReceive(errReceive)
+			return
+		}
+	}()
+	defer func() {
+		cancelReceive(context.Canceled)
+		stopReceive()
+		_ = pubsub.Close()
+		<-receiveDone
+		workers.Wait()
+		sampler.expire(time.Now(), true)
+	}()
+	endReceiveFailure := func(err error) error {
+		if cause := context.Cause(receiveCtx); cause != nil {
+			err = cause
+		}
+		if ctx.Err() == nil {
+			c.dispatchFenced.Store(true)
+			c.releaseFenced.Store(true)
+			// Processing failures must preserve the committed membership before cleanup clears heartbeatOK.
+			if len(args) > 1 {
+				c.markMembershipTakeoverEligible()
+			}
+			c.markReconnectFailure("subscription", err)
+		}
+		return c.endConfigSubscriberLifetimeWithSubscription(err, pubsub, "subscription failure")
+	}
+	errProbe := c.rebuildCommandPoolAndProbe(receiveCtx)
+	c.mu.Lock()
+	livenessMu.Lock()
+	expired := !time.Now().Before(deadline)
+	if errProbe == nil && receiveCtx.Err() == nil && !expired {
+		errProbe = c.activateSubscriptionLocked(sub)
+	}
+	livenessMu.Unlock()
+	c.mu.Unlock()
+	if expired {
+		failReceive(os.ErrDeadlineExceeded)
+	}
+	if receiveCtx.Err() != nil {
+		return endReceiveFailure(context.Cause(receiveCtx))
+	}
+	if errProbe != nil {
+		cancelReceive(errProbe)
+		c.markReconnectFailure("command probe", errProbe)
 		return c.endConfigSubscriberLifetimeWithSubscription(errProbe, pubsub, "fresh command probe failure")
 	}
-	c.resetReconnectFailures()
-	c.heartbeatOK.Store(true)
+	workers.Go(func() {
+		if errLatency := c.runClusterLatency(receiveCtx, pubsub, sampler); errLatency != nil {
+			failReceive(errLatency)
+		}
+	})
+	errFinish := c.finishClusterRebalance(receiveCtx, &workers)
+	if errFinish != nil && c.retryRebalanceRegistration(receiveCtx, &workers, errFinish, failReceive) {
+		errFinish = nil
+	}
+	if errFinish != nil || receiveCtx.Err() != nil {
+		if ctx.Err() == nil {
+			// A probe alone does not make this endpoint a working fallback.
+			// Keep the retry target pinned across the next discovery snapshot.
+			c.mu.Lock()
+			c.releaseReady = false
+			c.pinRecoveryTarget()
+			c.mu.Unlock()
+		}
+		return endReceiveFailure(errFinish)
+	}
+	// The planned target can serve while the planner records the move.
+	c.mu.Lock()
+	c.reconnectFailures = 0
+	c.failedHomes = nil
+	c.fastFailover = false
+	c.mu.Unlock()
 	if onReady != nil {
 		onReady()
 	}
 
 	for {
-		_, receiveTimeout = c.subscriptionParameters()
-		event, errReceive := pubsub.ReceiveTimeout(ctx, receiveTimeout)
-		if errReceive != nil {
-			if ctx.Err() == nil {
-				if c.heartbeatOK.Load() {
-					c.markMembershipTakeoverEligible()
-				}
-				if isTimeoutError(errReceive) {
-					c.markSubscriptionTimeout()
-				} else {
-					c.markReconnectFailure("subscription")
-				}
-			}
-			return c.endConfigSubscriberLifetimeWithSubscription(errReceive, pubsub, "heartbeat loss")
+		var event any
+		select {
+		case <-receiveCtx.Done():
+			return endReceiveFailure(context.Cause(receiveCtx))
+		case event = <-events:
+		}
+		if receiveCtx.Err() != nil {
+			return endReceiveFailure(context.Cause(receiveCtx))
 		}
 		switch msg := event.(type) {
 		case *redis.Message:
 			if msg == nil {
 				continue
 			}
-			if errApply := c.handleSubscriptionPayload(ctx, msg.Channel, msg.Payload, onConfig); errApply != nil {
-				if strings.EqualFold(strings.TrimSpace(msg.Channel), redisChannelCluster) {
-					log.Warn("failed to apply cluster update from home control center, ignoring")
-				} else {
-					log.Warn("failed to apply config update from home control center, ignoring")
+			if errApply := c.handleSubscriptionPayload(receiveCtx, msg.Channel, msg.Payload, onConfig); errApply != nil {
+				if receiveCtx.Err() != nil {
+					return endReceiveFailure(errApply)
 				}
+				if errors.Is(errApply, ErrRebalanceRequested) {
+					cancelReceive(ErrRebalanceRequested)
+					return c.endConfigSubscriberLifetimeWithSubscription(errApply, pubsub, "planned rebalance")
+				}
+				if strings.EqualFold(strings.TrimSpace(msg.Channel), redisChannelCluster) {
+					if c.retryRebalanceRegistration(receiveCtx, &workers, errApply, failReceive) {
+						continue
+					}
+					return endReceiveFailure(errApply)
+				}
+				if strings.EqualFold(strings.TrimSpace(msg.Channel), redisChannelRebalance) {
+					return endReceiveFailure(errApply)
+				}
+				log.Warn("failed to apply config update from home control center, ignoring")
 			}
-		case *redis.Pong:
-			c.resetReconnectFailures()
-		case *redis.Subscription:
-			continue
 		default:
 			log.Debugf("home subscription returned unsupported message type %T", event)
 		}
+	}
+}
+
+// receiveSubscriptionEvent preserves the absolute heartbeat deadline across ordinary messages.
+func receiveSubscriptionEvent(ctx context.Context, pubsub *redis.PubSub, sampler *clusterRTTSampler, deadline time.Time) (any, error) {
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, os.ErrDeadlineExceeded
+		}
+		event, errReceive := pubsub.ReceiveTimeout(ctx, remaining)
+		if errReceive != nil {
+			return nil, errReceive
+		}
+		if !time.Now().Before(deadline) {
+			return nil, os.ErrDeadlineExceeded
+		}
+		if _, ok := event.(*redis.Subscription); ok {
+			return nil, fmt.Errorf("unexpected Home subscription ACK after initialization")
+		}
+		if pong, ok := event.(*redis.Pong); ok && pong != nil && strings.HasPrefix(pong.Payload, "home-rtt/") {
+			// Timestamp before consumer callbacks, and also exclude stale or duplicate telemetry from liveness.
+			sampler.pong(pong.Payload, time.Now())
+			continue
+		}
+		return event, nil
 	}
 }
 
@@ -2035,6 +2723,7 @@ func receiveSubscriptionACKs(ctx context.Context, pubsub *redis.PubSub, receiveT
 
 func (c *Client) endConfigSubscriberLifetime(err error) error {
 	c.heartbeatOK.Store(false)
+	c.failClusterRebalance()
 	if !c.managedLifetime() {
 		c.Close()
 	}
@@ -2043,9 +2732,12 @@ func (c *Client) endConfigSubscriberLifetime(err error) error {
 
 func (c *Client) endConfigSubscriberLifetimeWithSubscription(err error, subscription subscriptionCloser, reason string) error {
 	c.heartbeatOK.Store(false)
+	if !errors.Is(err, ErrRebalanceRequested) {
+		c.failClusterRebalance()
+	}
 	if subscription != nil {
 		if errClose := subscription.Close(); errClose != nil {
-			log.WithError(errClose).Debugf("Home subscription close after %s", reason)
+			log.Debugf("Home subscription close after %s: %v", reason, errClose)
 		}
 	}
 	if !c.managedLifetime() {
@@ -2057,7 +2749,7 @@ func (c *Client) endConfigSubscriberLifetimeWithSubscription(err error, subscrip
 // StartConfigSubscriber is retained for callers that do not need the lifetime error.
 func (c *Client) StartConfigSubscriber(ctx context.Context, onConfig func([]byte) error) {
 	if errRun := c.RunConfigSubscriberLifetime(ctx, onConfig, nil); errRun != nil && !errors.Is(errRun, context.Canceled) {
-		log.WithError(errRun).Warn("Home config subscription lifetime ended")
+		log.Warnf("Home config subscription lifetime ended: %v", errRun)
 	}
 }
 
